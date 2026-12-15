@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.5.24
+
+- The artifact preview now runs design pages (.dc.html) instead of showing a simplified copy: values from the page logic, loops, conditions, imported components, clicks and state work as on claude.ai. A note appears only if something fails. An artifact whose entry file is not index.html opens at its own path, so its styles and imports load.
+
 ## 2.5.23
 
 - An account whose folder was deleted outside Switchboard is removed from the list at start, instead of staying as a broken entry that auto-switch could still pick. Nothing happens when the parent folder is missing too (unplugged drive, unmounted share).

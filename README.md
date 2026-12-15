@@ -113,7 +113,7 @@ Shared items are links. On Windows, folders use junctions, which need no admin r
 - If `/status` shows the wrong account right after startup, reload the window once.
 - If a tool replaces a shared file instead of editing it, the link breaks. Switchboard offers **Relink** and keeps a `.bak` copy.
 - On macOS, logins live in the Keychain, so the plan may not show.
-- The artifact preview shows files as they are on disk. Dynamic parts of design pages (loops, conditions, imports) are simplified, files uploaded to claude.ai are not shown, and artifacts in a session scratchpad disappear when Windows cleans its temp folder.
+- The artifact preview shows files as they are on disk. Design pages run on a small local stand-in for the claude.ai runtime (values, loops, conditions, imports, clicks, state), so rare features may differ; files uploaded to claude.ai are not shown, and artifacts in a session scratchpad disappear when Windows cleans its temp folder.
 - Plan limits, usage and artifact detection rely on undocumented Claude Code formats and may break after updates.
 
 </details>

@@ -51,7 +51,9 @@ test('server: serves artifacts, canvas, blocks bad Host and dotfiles', async (t)
   assert.match(index.body, /Page/);
   assert.match(index.body, /Canvas/);
 
-  const pageRes = await get(port, '/a/PAGE/');
+  const entryRes = await get(port, '/a/PAGE/');
+  assert.strictEqual(entryRes.status, 302); // entry other than index.html: served from its own path
+  const pageRes = await get(port, '/a/PAGE/f/page.html');
   assert.strictEqual(pageRes.status, 200);
   assert.match(pageRes.body, /<h1>Hello<\/h1>/);
   assert.match(pageRes.body, /EventSource/); // live reload injected
