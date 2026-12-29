@@ -907,6 +907,7 @@ async function startLimitWatcher(context) {
     const entries = await tail.readNew(uri.fsPath);
     for (const o of entries) {
       const p = promptText(o);
+      if (o.subtype === 'compact_boundary') onCompacted(o.sessionId);
       // A message sent while Claude works is queued first.
       if (delivery && o.sessionId && (!delivery.sessionId || o.sessionId === delivery.sessionId)
         && (p === delivery.text || o.type === 'queue-operation')) delivered();
@@ -1234,7 +1235,8 @@ async function readDraft() {
   }
 }
 
-async function typeContinue(sessionId, { idleMs = autoContinueIdleMs(), open = true, text = t('continue') } = {}) {
+// `then`: a second message for right after the first; Claude Code queues it.
+async function typeContinue(sessionId, { idleMs = autoContinueIdleMs(), open = true, text = t('continue'), then = '' } = {}) {
   if (!(await raiseThisWindow())) { log.info('Auto-continue: could not bring this VS Code window to the front'); return 'busy'; }
   if (open) {
     await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId || undefined);
@@ -1246,8 +1248,19 @@ async function typeContinue(sessionId, { idleMs = autoContinueIdleMs(), open = t
   const needIdle = raisedAt ? Math.min(idleMs, Date.now() - raisedAt - 500) : idleMs;
   if (!vscode.window.state.focused) { log.info('Auto-continue: this window lost focus at the last check'); return 'busy'; }
   if ((await userIdleMs()) < needIdle) { log.info('Auto-continue: keyboard or mouse input at the last check'); return 'busy'; }
-  if (!text.startsWith(KEEP_WARM_MARK)) expectDelivery(sessionId, text); // pings have a check of their own
+  // Pings have a check of their own; a /command is not logged as a prompt.
+  if (!text.startsWith(KEEP_WARM_MARK) && !text.startsWith('/')) expectDelivery(sessionId, text);
   await typeKeepingDraft(text);
+  if (then) {
+    await sleep(1500);
+    if (vscode.window.state.focused) {
+      expectDelivery(sessionId, then);
+      await typeKeepingDraft(then);
+    } else {
+      log.info('Auto-continue: this window lost focus before the second message');
+      openInClaudeCode(sessionId, then);
+    }
+  }
   log.info(`Auto-continue: typed "${text}" into session ${sessionId || '(open panel)'}`);
   return 'sent';
 }
@@ -1270,7 +1283,7 @@ function noteCacheActivity(o) {
   if (o?.sessionId && (o.type === 'user' || o.type === 'assistant')) {
     sessions.set(o.sessionId, { at: Date.now(), done: o.type === 'assistant' && o.message?.stop_reason === 'end_turn' });
     // The tool call in the log tells which conversation asked for the switch.
-    if (o.type === 'assistant' && (o.message?.content || []).some?.((c) => c?.type === 'tool_use' && [`mcp__${mcp.NAME}__switch_account`, `mcp__${mcp.NAME}__continue_after_reset`].includes(c.name))) toolCaller = o.sessionId;
+    if (o.type === 'assistant' && (o.message?.content || []).some?.((c) => c?.type === 'tool_use' && ['switch_account', 'continue_after_reset', 'compact_conversation'].some((n) => c.name === `mcp__${mcp.NAME}__${n}`))) toolCaller = o.sessionId;
   }
   const u = o?.type === 'assistant' && o.message?.usage;
   if (!u) return;
@@ -1334,7 +1347,7 @@ function retryKeepWarm() {
 }
 
 // Tries now and then every minute until the user is idle, for up to a few hours.
-function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue') } = {}, onSent) {
+function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue'), then = '' } = {}, onSent) {
   stopAutoContinue();
   const run = { cancelled: false, sent: false, pending: null };
   autoContinueRun = run;
@@ -1344,7 +1357,7 @@ function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue
     autoContinueTimer = null;
     if (run.cancelled) return;
     if (!logged) { logged = true; log.info(`Auto-continue: waiting until keyboard and mouse are idle for ${Math.round(autoContinueIdleMs() / 1e3)} s, checking every minute`); }
-    run.pending = autoContinue(sessionId, { text }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
+    run.pending = autoContinue(sessionId, { text, then }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
     const res = await run.pending;
     run.pending = null;
     if (res === 'sent') { run.sent = true; if (autoContinueRun === run) autoContinueRun = null; return onSent(); }
@@ -1586,7 +1599,7 @@ function startTools() {
   if (toolsServer || toolsMode() === 'off') return;
   toolsServer = mcp.startMcpServer({
     version: ctx.extension.packageJSON.version,
-    handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, limit_notice: toolNotice },
+    handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, compact_conversation: toolCompact, limit_notice: toolNotice },
     onAddress: (url) => { const again = !!toolsUrl; toolsUrl = url; if (again) applyEnv(selectedAccount()); },
     log: (m) => log.warn(m),
   });
@@ -1596,6 +1609,7 @@ function stopTools() {
   toolsServer = null;
   toolsUrl = '';
   plannedSwitch = null;
+  plannedCompact = null;
   pendingAsk = null;
   updatePlanItem();
 }
@@ -1653,6 +1667,7 @@ async function toolStatus() {
   return {
     accounts, most_left_elsewhere: best?.name || null,
     switching: toolsMode() === 'auto' ? 'allowed without asking the user' : 'the user is asked first',
+    ...(keepWarm.context ? { conversation_tokens: keepWarm.context } : {}),
     ...(plannedSwitch ? { switch_planned_to: plannedSwitch.account.name } : {}),
   };
 }
@@ -1734,6 +1749,64 @@ async function toolContinueLater({ continue_with: next }) {
   };
 }
 
+// Claude compacts its own conversation. /compact goes through Claude Code's input like the user's own
+// would: it reuses the prompt cache and needs no reload.
+let plannedCompact = null; // { sessionId, text, note, at }: runs when Claude ends its turn
+let compactRun = null; // the wait for an idle moment to type it
+let lastToolCompact = 0;
+const COMPACT_MIN = 40000; // below this a summary frees next to nothing
+async function toolCompact({ keep, continue_with: next }) {
+  if (plannedSwitch) return { error: 'A switch is planned, which compacts a long conversation by itself. End your turn.' };
+  if (plannedCompact || compactRun) return { error: 'Compacting is already planned. End your turn.' };
+  if (keepWarm.context && keepWarm.context < COMPACT_MIN) return { error: `The conversation is short (${keepWarm.context} tokens): nothing to gain.` };
+  if (Date.now() - lastToolCompact < TOOL_SWITCH_PAUSE) return { error: 'You compacted a few minutes ago.' };
+  plannedCompact = {
+    text: `/compact ${mcp.plain(keep, 1500)}`,
+    note: typeof next === 'string' && next.trim() ? mcp.plain(`[Switchboard] You compacted this conversation. Your note for going on: ${next}`, 3000) : '',
+    at: Date.now(),
+  };
+  updatePlanItem();
+  log.info(`Claude plans to compact its conversation (${keepWarm.context || '?'} tokens)`);
+  const types = cfg('experimental.autoContinue') && process.platform === 'win32';
+  return {
+    status: 'planned', what_now: 'Save findings that must not be lost to files, then end your turn.',
+    after: types ? 'The conversation is compacted once the user is idle' + (plannedCompact.note ? ', then your note is sent to you.' : '.')
+      : 'The /compact command waits in the input box until the user presses Enter.' + (plannedCompact.note ? ' Your note follows in the same way.' : ''),
+  };
+}
+
+function runPlannedCompact() {
+  const p = plannedCompact;
+  if (!p || switching) return;
+  const sessionId = toolCaller || lastSessionId;
+  if (!sessions.get(sessionId)?.done) return;
+  plannedCompact = null;
+  lastToolCompact = Date.now();
+  if (!(cfg('experimental.autoContinue') && process.platform === 'win32')) {
+    updatePlanItem();
+    compactNote = p.note ? { sessionId, note: p.note, at: Date.now() } : null;
+    openInClaudeCode(sessionId, p.text);
+    return;
+  }
+  const run = startAutoContinue(sessionId, { forMs: SWITCH_CONTINUE_FOR_MS, text: p.text, then: p.note }, () => {
+    compactRun = null;
+    updatePlanItem();
+    vscode.window.setStatusBarMessage(t('$(fold) Claude compacts the conversation'), 15e3);
+  });
+  compactRun = run;
+  updatePlanItem();
+  setTimeout(() => { if (compactRun === run) { compactRun = null; updatePlanItem(); } }, SWITCH_CONTINUE_FOR_MS + 2 * RETRY_MS);
+}
+
+// Without typing: the note goes into the input box once the user has sent the /compact.
+let compactNote = null;
+function onCompacted(sessionId) {
+  const n = compactNote;
+  if (!n || n.sessionId !== sessionId) return;
+  compactNote = null;
+  if (Date.now() - n.at < 60 * 60e3) openInClaudeCode(sessionId, n.note);
+}
+
 // What is planned, in the status bar; a click cancels it.
 let planItem = null;
 function updatePlanItem() {
@@ -1747,6 +1820,9 @@ function updatePlanItem() {
   } else if (plannedSwitch) {
     planItem.text = `$(arrow-swap) ${t('{0} after this turn', plannedSwitch.account.name)}`;
     planItem.tooltip = t('Claude switches to {0} when it finishes: {1}. Click to cancel.', plannedSwitch.account.name, plannedSwitch.reason);
+  } else if (plannedCompact || compactRun) {
+    planItem.text = `$(fold) ${plannedCompact ? t('compact after this turn') : t('compact once you are idle')}`;
+    planItem.tooltip = t('Claude asked to compact this conversation. Click to cancel.');
   } else if (later) {
     planItem.text = `$(clock) ${t('continues {0} on {1}', notices.fmtWhen(r.resetAt), later.name)}`;
     planItem.tooltip = t('The conversation continues when the limit of {0} resets. Click to cancel.', later.name);
@@ -1761,7 +1837,11 @@ async function cmdCancelPlan() {
     return;
   }
   if (plannedSwitch) plannedSwitch = null;
-  else {
+  else if (plannedCompact || compactRun) {
+    plannedCompact = null;
+    if (compactRun && autoContinueRun === compactRun) stopAutoContinue();
+    compactRun = null;
+  } else {
     await ctx.workspaceState.update(K_RESET_REMINDER, undefined);
     if (resetTimer) clearTimeout(resetTimer);
     stopAutoContinue();
@@ -1840,6 +1920,7 @@ async function toolSwitch({ account, reason, continue_with: next }) {
 
 // Waits until no conversation of this window is in the middle of a turn: the reload would cut it off.
 function runPlannedSwitch() {
+  runPlannedCompact();
   const p = plannedSwitch;
   if (!p || switching) return;
   if (Date.now() - p.at > 60 * 60e3) { plannedSwitch = null; updatePlanItem(); log.info('Planned switch dropped after an hour'); return; }

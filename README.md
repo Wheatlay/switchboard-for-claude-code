@@ -19,7 +19,9 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | **One account per window** | Work and personal side by side, in two windows, at the same time. |
 | **Remembers each repo** | Open a repository and its account is applied for you. |
 | **Plan limits at a glance** | 5-hour and 7-day usage for every account, before you hit the wall. |
-| **Your `~/.claude` stays untouched** | It becomes the *Default* account and is never moved, deleted or overwritten. |
+| **The conversation goes with you** | Switch accounts mid-conversation: it is compacted, moved and continued on the other account. |
+| **Claude can do it itself** | Optional tools let Claude check every account's limits, ask to switch before it runs out, and compact its own conversation. |
+| **Your `~/.claude` stays in place** | It becomes the *Default* account and is never moved or deleted. The few entries added to it are [listed below](#privacy). |
 
 ## Get started in a minute
 
@@ -44,7 +46,23 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 **Usage**
 - 5-hour and 7-day plan limits per account, in the status bar, tooltip and picker
 - Tokens used today, over 7 and 30 days and all time, with what it would cost at API prices. Daily totals are kept, so the history outlasts Claude Code's log cleanup.
-- When you hit a limit, Switchboard offers to switch to another account in one click
+- Notice at 90% of a limit, and again when it is used up, with a one-click switch to the account with the most left
+- The account tooltip says when the 5-hour limit runs out at your current pace
+- Reminder before an account's login ends, also for accounts you are not using
+
+**Same conversation, another account** (with [shared history](#settings) on)
+- A conversation started on one account goes on after a switch, where Claude Code by itself would refuse it
+- Conversations of 100k tokens or more are compacted first, so the new account does not have to read all of it again
+- When a limit resets, Switchboard offers to continue the interrupted conversation. On Windows it can do that by itself (experimental).
+
+**Tools for Claude** (off by default, `claudeAccounts.claudeTools`)
+- `accounts_status`: Claude sees the limits, reset times and pace of all your accounts
+- `switch_account`: Claude asks you to switch (`ask`) or does it by itself (`auto`) once it ends its turn, then goes on with its own note
+- `continue_after_reset`: with no account left, Claude goes on when the first limit resets
+- `compact_conversation`: Claude shortens its own long conversation at a natural break, keeps what it names, and goes on
+- While working, Claude is told when 85% and 95% of the limit is used
+- What is planned shows in the status bar; a click cancels it
+- After turning the tools on, reload every open VS Code window
 
 **Artifacts from any account**
 - A claude.ai artifact opens only in a browser logged into the account that published it. Switchboard previews artifacts that Claude Code publishes from local files on `http://127.0.0.1:4999`, from every account, with no login and live reload. Design canvases show their boards: pan, zoom, fit.
@@ -79,11 +97,14 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.artifactPreviewAutoOpen` | `true` | Open each new artifact's preview automatically. |
 | `claudeAccounts.artifactPreviewPort` | `4999` | Port of the preview. |
 | `claudeAccounts.suggestSwitchOnLimit` | `true` | Offer a switch when you hit a limit. |
+| `claudeAccounts.autoSwitchOnLimit` | `false` | Switch to the account with the most left without asking. |
 | `claudeAccounts.warnAtPercent` | `90` | Offer a switch before the limit is used up. `0` turns it off. |
 | `claudeAccounts.claudeTools` | `off` | Tools for Claude to see all limits and switch accounts: `off`, `ask` (you confirm each switch) or `auto`. |
 | `claudeAccounts.claudeToolsAccounts` | `[]` | Accounts those tools may use. Empty: all. |
 | `claudeAccounts.remindOnLimitReset` | `true` | When the limit resets, offer to continue the interrupted conversation. |
-| `claudeAccounts.experimental.autoContinue` | `false` | Experimental, Windows: after the reset, type `continue` + Enter into Claude Code by itself (only when VS Code is focused and you've been idle for `experimental.autoContinueIdleSeconds`, default 60 s). |
+| `claudeAccounts.experimental.autoContinue` | `false` | Experimental, Windows: after the reset, type `continue` + Enter into Claude Code by itself once you've been idle for `experimental.autoContinueIdleSeconds` (default 60 s). Brings the VS Code window to the front. Also sends Claude's note after `switch_account`. |
+| `claudeAccounts.experimental.preventSleep` | `false` | Experimental, Windows: keep the computer awake while something is waiting to be sent. |
+| `claudeAccounts.experimental.keepCacheWarm` | `false` | Experimental, Windows: keep the prompt cache of a large conversation warm while you are away. More options in Settings. |
 | `claudeAccounts.gravatar` | `false` | Gravatar pictures in the picker. |
 
 <details>
@@ -109,6 +130,8 @@ Claude Code reads its configuration folder from `CLAUDE_CONFIG_DIR`. Each accoun
 
 Shared items are links. On Windows, folders use junctions, which need no admin rights.
 
+A conversation belongs to the account it was started on, and Claude Code refuses to continue it on another one. With shared history, Switchboard turns that check off with Claude Code's own `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`. Compacting before a switch runs `/compact` with the Claude Code extension's CLI in the background.
+
 </details>
 
 <details>
@@ -117,6 +140,8 @@ Shared items are links. On Windows, folders use junctions, which need no admin r
 - Don't set `CLAUDE_CONFIG_DIR` in `claudeCode.environmentVariables`. It overrides switching everywhere. Switchboard detects this and offers to remove it.
 - If `/status` shows the wrong account right after startup, reload the window once.
 - If a tool replaces a shared file instead of editing it, the link breaks. Switchboard offers **Relink** and keeps a `.bak` copy.
+- After a switch Claude keeps the messages but not its earlier thinking: Claude Code ties that to the organization it was written in.
+- Continuing by itself works on Windows only and types real keystrokes, so it waits until you are idle. Elsewhere the text waits in the input box.
 - On macOS, logins live in the Keychain, so the plan may not show.
 - The artifact preview shows files as they are on disk. Design pages run on a small local stand-in for the claude.ai runtime (values, loops, conditions, imports, clicks, state), so rare features may differ; files uploaded to claude.ai are not shown, and artifacts in a session scratchpad disappear when Windows cleans its temp folder.
 - Plan limits, usage and artifact detection rely on undocumented Claude Code formats and may break after updates.
@@ -129,8 +154,8 @@ Shared items are links. On Windows, folders use junctions, which need no admin r
 - **Plan limits.** To read your limits, Switchboard takes the account's Claude Code login token from `.credentials.json` and asks `api.anthropic.com` for the account's usage, the same way Claude Code's `/usage` does. No tokens are used. Only if that fails does it fall back to a one-token request, whose response headers carry the limits. The login token goes only to Anthropic and is never stored or shown. Turn this off with `claudeAccounts.planLimits`.
 - **Artifact preview.** The preview server listens only on 127.0.0.1 and accepts only requests addressed to 127.0.0.1 or localhost. It serves just the folders of published artifacts, never hidden files such as `.env`.
 - **Gravatar** (off by default) sends a SHA-256 hash of the account's e-mail to gravatar.com.
-
 - **Tools for Claude** (off by default). A server on 127.0.0.1 with a random address per window tells Claude the names, plans and limits of your accounts, never e-mails or tokens. It is listed as `switchboard` in each account's `.claude.json`, with a hook in `settings.json` that tells Claude when the limit gets close; `off` removes both. Outside VS Code it offers nothing.
+- **What it changes outside its own storage.** Account folders in `~/.claude-accounts`. In each account's `.claude.json`: trusted folders and, for shared profiles, MCP servers are copied between accounts. In `settings.json` of accounts outside `~/.claude`: `Edit(...)` permission rules for plans and memory (a shared profile's `settings.json` is the one in `~/.claude`). With tools for Claude on: the server and the hook above.
 
 ## Requirements
 

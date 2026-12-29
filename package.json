@@ -1,8 +1,8 @@
 {
 	"name": "switchboard-for-claude-code",
 	"displayName": "Switchboard for Claude Code",
-	"description": "Switch Claude Code accounts per window or repository and see every account's plan limits in the status bar. Not affiliated with Anthropic.",
-	"version": "2.6.0",
+	"description": "Switch Claude Code accounts per window or repository, keep the conversation going, and see every account's plan limits in the status bar. Not affiliated with Anthropic.",
+	"version": "2.7.0",
 	"publisher": "wheatlay",
 	"author": {
 		"name": "Wheatlay"
@@ -169,21 +169,6 @@
 						"default": true,
 						"markdownDescription": "%cfg.applyToTerminal%",
 						"order": 2
-					},
-					"claudeAccounts.compactBeforeSwitch": {
-						"scope": "application",
-						"type": "boolean",
-						"default": true,
-						"markdownDescription": "%cfg.compactBeforeSwitch%",
-						"order": 3
-					},
-					"claudeAccounts.compactBeforeSwitchMinContext": {
-						"scope": "application",
-						"type": "integer",
-						"default": 100000,
-						"minimum": 0,
-						"markdownDescription": "%cfg.compactBeforeSwitchMinContext%",
-						"order": 4
 					}
 				}
 			},
@@ -242,7 +227,22 @@
 						"type": "boolean",
 						"default": true,
 						"markdownDescription": "%cfg.continueAcrossAccounts%",
-						"order": 0.5
+						"order": 1
+					},
+					"claudeAccounts.compactBeforeSwitch": {
+						"scope": "application",
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "%cfg.compactBeforeSwitch%",
+						"order": 2
+					},
+					"claudeAccounts.compactBeforeSwitchMinContext": {
+						"scope": "application",
+						"type": "integer",
+						"default": 100000,
+						"minimum": 0,
+						"markdownDescription": "%cfg.compactBeforeSwitchMinContext%",
+						"order": 3
 					},
 					"claudeAccounts.historyItems": {
 						"scope": "application",
@@ -257,7 +257,7 @@
 							"todos"
 						],
 						"markdownDescription": "%cfg.historyItems%",
-						"order": 1
+						"order": 4
 					},
 					"claudeAccounts.sharedItems": {
 						"scope": "application",
@@ -276,7 +276,7 @@
 							"plugins"
 						],
 						"description": "%cfg.sharedItems%",
-						"order": 2
+						"order": 5
 					}
 				}
 			},
@@ -292,20 +292,6 @@
 						"description": "%cfg.planLimits%",
 						"order": 0
 					},
-					"claudeAccounts.suggestSwitchOnLimit": {
-						"scope": "application",
-						"type": "boolean",
-						"default": true,
-						"markdownDescription": "%cfg.suggestSwitchOnLimit%",
-						"order": 1
-					},
-					"claudeAccounts.autoSwitchOnLimit": {
-						"scope": "application",
-						"type": "boolean",
-						"default": false,
-						"markdownDescription": "%cfg.autoSwitchOnLimit%",
-						"order": 2
-					},
 					"claudeAccounts.warnAtPercent": {
 						"scope": "application",
 						"type": "integer",
@@ -313,14 +299,35 @@
 						"minimum": 0,
 						"maximum": 99,
 						"markdownDescription": "%cfg.warnAtPercent%",
+						"order": 1
+					},
+					"claudeAccounts.suggestSwitchOnLimit": {
+						"scope": "application",
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "%cfg.suggestSwitchOnLimit%",
+						"order": 2
+					},
+					"claudeAccounts.autoSwitchOnLimit": {
+						"scope": "application",
+						"type": "boolean",
+						"default": false,
+						"markdownDescription": "%cfg.autoSwitchOnLimit%",
 						"order": 3
+					},
+					"claudeAccounts.remindOnLimitReset": {
+						"scope": "application",
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "%cfg.remindOnLimitReset%",
+						"order": 4
 					}
 				}
 			},
 			{
 				"id": "claudeAccounts.claudeToolsSection",
 				"title": "%cfg.section.claudeTools%",
-				"order": 3.5,
+				"order": 4,
 				"properties": {
 					"claudeAccounts.claudeTools": {
 						"scope": "application",
@@ -354,15 +361,8 @@
 			{
 				"id": "claudeAccounts.afterReset",
 				"title": "%cfg.section.afterReset%",
-				"order": 4,
+				"order": 5,
 				"properties": {
-					"claudeAccounts.remindOnLimitReset": {
-						"scope": "application",
-						"type": "boolean",
-						"default": true,
-						"markdownDescription": "%cfg.remindOnLimitReset%",
-						"order": 0
-					},
 					"claudeAccounts.experimental.autoContinue": {
 						"scope": "application",
 						"type": "boolean",
@@ -371,7 +371,7 @@
 							"experimental"
 						],
 						"markdownDescription": "%cfg.experimental.autoContinue%",
-						"order": 1
+						"order": 0
 					},
 					"claudeAccounts.experimental.autoContinueIdleSeconds": {
 						"scope": "application",
@@ -380,14 +380,32 @@
 						"minimum": 10,
 						"maximum": 3600,
 						"markdownDescription": "%cfg.experimental.autoContinueIdleSeconds%",
+						"order": 1
+					},
+					"claudeAccounts.experimental.afterTyping": {
+						"scope": "application",
+						"type": "string",
+						"enum": [
+							"screenSaver",
+							"screenOff"
+						],
+						"default": "screenSaver",
+						"markdownDescription": "%cfg.experimental.afterTyping%",
 						"order": 2
+					},
+					"claudeAccounts.experimental.preventSleep": {
+						"scope": "application",
+						"type": "boolean",
+						"default": false,
+						"markdownDescription": "%cfg.experimental.preventSleep%",
+						"order": 3
 					}
 				}
 			},
 			{
 				"id": "claudeAccounts.statusBar",
 				"title": "%cfg.section.statusBar%",
-				"order": 5,
+				"order": 6,
 				"properties": {
 					"claudeAccounts.statusBarStyle": {
 						"scope": "application",
@@ -425,7 +443,7 @@
 			{
 				"id": "claudeAccounts.artifacts",
 				"title": "%cfg.section.artifacts%",
-				"order": 6,
+				"order": 7,
 				"properties": {
 					"claudeAccounts.artifactPreview": {
 						"scope": "application",
@@ -455,7 +473,7 @@
 			{
 				"id": "claudeAccounts.promptCache",
 				"title": "%cfg.section.promptCache%",
-				"order": 7,
+				"order": 8,
 				"properties": {
 					"claudeAccounts.experimental.keepCacheWarm": {
 						"scope": "application",
@@ -492,28 +510,13 @@
 						"maximum": 3300,
 						"markdownDescription": "%cfg.experimental.keepCacheWarmIdleSeconds%",
 						"order": 3
-					},
-					"claudeAccounts.experimental.afterTyping": {
-						"scope": "application",
-						"type": "string",
-						"enum": ["screenSaver", "screenOff"],
-						"default": "screenSaver",
-						"markdownDescription": "%cfg.experimental.afterTyping%",
-						"order": 4
-					},
-					"claudeAccounts.experimental.preventSleep": {
-						"scope": "application",
-						"type": "boolean",
-						"default": false,
-						"markdownDescription": "%cfg.experimental.preventSleep%",
-						"order": 5
 					}
 				}
 			},
 			{
 				"id": "claudeAccounts.advanced",
 				"title": "%cfg.section.advanced%",
-				"order": 8,
+				"order": 9,
 				"properties": {
 					"claudeAccounts.accountsRoot": {
 						"scope": "application",

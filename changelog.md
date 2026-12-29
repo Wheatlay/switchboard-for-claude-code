@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.7.0
+
+- New tool for Claude, `compact_conversation` (with `claudeAccounts.claudeTools` on): Claude compacts its own conversation at a natural break, says what the summary must keep, and goes on with its own note. No account switch and no reload. It waits until Claude ends its turn and, when typed by Switchboard, until you are idle; the status bar shows it and a click cancels it. Refused for conversations under 40k tokens and within 10 minutes of the last time. `accounts_status` now also shows the size of the conversation.
+- The README describes the features of 2.6.0: continuing a conversation on another account, tools for Claude, notices before a limit.
+- Settings are regrouped: everything about moving a conversation is under **Shared history and files**, all limit notices under **Usage limits**, and everything that types by itself under **Continue by itself**. Names and values stay the same.
+
 ## 2.6.0
 
 - Conversations go on after a switch again. Claude Code now refuses to continue a conversation on another account than it started on ("Nothing was sent: this session can't continue on your current sign-in"), which also stopped the automatic "continue". With shared history, Switchboard now turns that check off with Claude Code's own `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`. The earlier messages are sent with the new account; to keep the check, turn off `claudeAccounts.continueAcrossAccounts`.

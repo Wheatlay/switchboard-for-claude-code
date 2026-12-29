@@ -29,7 +29,7 @@ test('mcp: handshake, tool list, calls and errors', () => withServer({
   assert.strictEqual(init.result.protocolVersion, '2025-06-18');
   assert.strictEqual((await post({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   const list = await (await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
-  assert.deepStrictEqual(list.result.tools.map((x) => x.name), ['accounts_status', 'switch_account', 'continue_after_reset']);
+  assert.deepStrictEqual(list.result.tools.map((x) => x.name), ['accounts_status', 'switch_account', 'continue_after_reset', 'compact_conversation']);
   const ok = await (await post(call('accounts_status', {}))).json();
   assert.deepStrictEqual(JSON.parse(ok.result.content[0].text), { accounts: [] });
   const missing = await (await post(call('switch_account', { account: 'P' }))).json();
@@ -98,7 +98,7 @@ const list = { jsonrpc: '2.0', id: 2, method: 'tools/list' };
 
 test('proxy: passes messages to the window', () => withServer({ accounts_status: async () => ({ ok: 1 }) }, async (post, url) => {
   const out = await proxy(url, [{ jsonrpc: '2.0', method: 'notifications/initialized' }, list, { ...call('accounts_status', {}), id: 3 }]);
-  assert.strictEqual(out.find((m) => m.id === 2).result.tools.length, 3);
+  assert.strictEqual(out.find((m) => m.id === 2).result.tools.length, 4);
   assert.deepStrictEqual(JSON.parse(out.find((m) => m.id === 3).result.content[0].text), { ok: 1 });
 }));
 
