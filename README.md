@@ -64,6 +64,8 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.accountsRoot` | `~/.claude-accounts` | Where account folders live. |
 | `claudeAccounts.sharedItems` | settings, CLAUDE.md, agents… | What shared-profile accounts reuse from `~/.claude`. |
 | `claudeAccounts.shareHistory` | `false` | Shared conversation history. Change it with the **Share history** command so existing history is merged. |
+| `claudeAccounts.continueAcrossAccounts` | `true` | With shared history, a conversation goes on after a switch instead of being refused by Claude Code. Its earlier messages are then sent with the new account. |
+| `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. |
 | `claudeAccounts.historyItems` | projects, history.jsonl… | What counts as history. |
 | `claudeAccounts.autoApplyRepoDefault` | `true` | Apply the repository's account when it opens. |
 | `claudeAccounts.reloadBehavior` | `always` | Reload after switching: `ask`, `always` or `never`. A reload closes the open Claude Code conversation and terminals. |
@@ -77,6 +79,9 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.artifactPreviewAutoOpen` | `true` | Open each new artifact's preview automatically. |
 | `claudeAccounts.artifactPreviewPort` | `4999` | Port of the preview. |
 | `claudeAccounts.suggestSwitchOnLimit` | `true` | Offer a switch when you hit a limit. |
+| `claudeAccounts.warnAtPercent` | `90` | Offer a switch before the limit is used up. `0` turns it off. |
+| `claudeAccounts.claudeTools` | `off` | Tools for Claude to see all limits and switch accounts: `off`, `ask` (you confirm each switch) or `auto`. |
+| `claudeAccounts.claudeToolsAccounts` | `[]` | Accounts those tools may use. Empty: all. |
 | `claudeAccounts.remindOnLimitReset` | `true` | When the limit resets, offer to continue the interrupted conversation. |
 | `claudeAccounts.experimental.autoContinue` | `false` | Experimental, Windows: after the reset, type `continue` + Enter into Claude Code by itself (only when VS Code is focused and you've been idle for `experimental.autoContinueIdleSeconds`, default 60 s). |
 | `claudeAccounts.gravatar` | `false` | Gravatar pictures in the picker. |
@@ -124,6 +129,8 @@ Shared items are links. On Windows, folders use junctions, which need no admin r
 - **Plan limits.** To read your limits, Switchboard takes the account's Claude Code login token from `.credentials.json` and asks `api.anthropic.com` for the account's usage, the same way Claude Code's `/usage` does. No tokens are used. Only if that fails does it fall back to a one-token request, whose response headers carry the limits. The login token goes only to Anthropic and is never stored or shown. Turn this off with `claudeAccounts.planLimits`.
 - **Artifact preview.** The preview server listens only on 127.0.0.1 and accepts only requests addressed to 127.0.0.1 or localhost. It serves just the folders of published artifacts, never hidden files such as `.env`.
 - **Gravatar** (off by default) sends a SHA-256 hash of the account's e-mail to gravatar.com.
+
+- **Tools for Claude** (off by default). A server on 127.0.0.1 with a random address per window tells Claude the names, plans and limits of your accounts, never e-mails or tokens. It is listed as `switchboard` in each account's `.claude.json`, with a hook in `settings.json` that tells Claude when the limit gets close; `off` removes both. Outside VS Code it offers nothing.
 
 ## Requirements
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.6.0
+
+- Conversations go on after a switch again. Claude Code now refuses to continue a conversation on another account than it started on ("Nothing was sent: this session can't continue on your current sign-in"), which also stopped the automatic "continue". With shared history, Switchboard now turns that check off with Claude Code's own `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`. The earlier messages are sent with the new account; to keep the check, turn off `claudeAccounts.continueAcrossAccounts`.
+- New `claudeAccounts.claudeTools` (off by default): Claude can see the limits of all your accounts (`accounts_status`) and move the window to another one (`switch_account`), with your confirmation (`ask`) or by itself (`auto`). The switch waits until Claude ends its turn, and Claude goes on with its own note. `claudeToolsAccounts` limits which accounts it may use. With no account left, `continue_after_reset` lets Claude go on when the first limit resets. While working, Claude is told once at 85% and once at 95% of the limit.
+- A question from Claude, a planned switch or a continuation shows in the status bar; a click answers or cancels it.
+- After turning the tools on, reload every open VS Code window: conversations opened before note a harmless hook error ("MCP server 'switchboard' not connected") until then.
+- The tooltip of an account says when its 5-hour limit runs out at the current pace, and by when to log in again. A login about to end is marked in the status bar and announced once a day, also for accounts not in use. **Manage accounts** has **Log in again**.
+- Fix: permission rules for plans and memory no longer include `Write(...)`, which Claude Code ignores and warns about at every `claude -p`. Those, and the rules of deleted accounts, are removed from `settings.json`.
+- Long conversations (100k tokens or more) are compacted before a switch, so the new account does not have to read all of it again. The account being left does it, or the new one when the old one is used up. Cancel on the notification switches without compacting. Settings: `compactBeforeSwitch`, `compactBeforeSwitchMinContext`.
+- New notice before the limit is used up (`warnAtPercent`, default 90%), when another account has clearly more left.
+- Clearer notifications: which limit is used up, when it resets and how long that is, how much each offered account has used. Used-up accounts are no longer offered. Errors have a **Show logs** button. After a switch the status bar shows the new account's limits.
+- "continue" counts as sent only once it shows up in the conversation; if it does not, a notification says so.
+- No second "continue" after a limit reset when Claude Code already went on by itself.
+- Fix: subagents and limit errors no longer distort the conversation size and "Claude is done" state used by keep-alive.
+
 ## 2.5.24
 
 - The artifact preview now runs design pages (.dc.html) instead of showing a simplified copy: values from the page logic, loops, conditions, imported components, clicks and state work as on claude.ai. A note appears only if something fails. An artifact whose entry file is not index.html opens at its own path, so its styles and imports load.

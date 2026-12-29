@@ -12,7 +12,11 @@ const { encodeProjectDir, isRateLimitEntry, formatTokens, totalTokens, TailReade
 const { updateHistory, sumDays, firstDay, daysAgo } = require('./lib/history');
 const { ArtifactScanner, readRegistry, addToRegistry } = require('./lib/artifacts');
 const { createPreviewServer } = require('./lib/preview');
-const { fetchLimits, limitsText, limitsTable, fmtClock, project, LoggedOut, TokenExpired } = require('./lib/limits');
+const { fetchLimits, limitsText, limitsTable, fmtClock, project, addSample, fullAt, LoggedOut, TokenExpired } = require('./lib/limits');
+
+const { compactSession } = require('./lib/compact');
+const notices = require('./lib/notices');
+const mcp = require('./lib/mcp');
 
 const t = (message, ...args) => vscode.l10n.t(message, ...args);
 
@@ -163,6 +167,8 @@ function overridingSetting() {
 
 // ───────────────────────── applying an account ─────────────────────────
 
+const continuesAcrossAccounts = () => !!(cfg('shareHistory') && cfg('continueAcrossAccounts'));
+
 const touchedEnv = new Map(); // variable -> value before this extension changed it
 
 function setProcessEnv(name, value) {
@@ -177,7 +183,9 @@ function setProcessEnv(name, value) {
 }
 
 function desiredEnv(account) {
-  const env = { ...(account.env || {}) };
+  // Since 2.1.347 Claude Code refuses to continue a conversation on another account than it started on.
+  // With shared history that is the point of switching; this is Claude Code's own switch for it.
+  const env = { ...(continuesAcrossAccounts() ? { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' } : {}), ...(account.env || {}) };
   delete env.CLAUDE_CONFIG_DIR;
   if (account.dir) env.CLAUDE_CONFIG_DIR = account.dir;
   return env;
@@ -187,6 +195,7 @@ function applyEnv(account) {
   // The window's extension host: the Claude Code extension inherits this environment
   // when it starts the CLI. Every VS Code window has its own extension host.
   const env = desiredEnv(account);
+  if (toolsUrl) env[mcp.ENV] = toolsUrl;
   for (const name of touchedEnv.keys()) if (!(name in env)) setProcessEnv(name, undefined);
   for (const [name, value] of Object.entries(env)) setProcessEnv(name, value);
 
@@ -205,22 +214,39 @@ function applyEnv(account) {
 }
 
 // `resume`: the conversation a usage limit cut off, which the reloaded window continues with "continue".
-async function selectAccount(account, reason, { reload = true, resume = '' } = {}) {
+let switching = false; // compacting takes a while: a second switch must not start meanwhile
+async function selectAccount(account, reason, opts = {}) {
+  if (switching) { log.info(`Switch to ${account.name} ignored: another switch is in progress`); return; }
+  switching = true;
+  try { return await doSelectAccount(account, reason, opts); } finally { switching = false; }
+}
+
+// `note`: a message for Claude after the reload, in conversation `noteSession` (its own switch_account).
+async function doSelectAccount(account, reason, { reload = true, resume = '', note = '', noteSession = '' } = {}) {
   const prev = selectedAccount();
   if (prev.id !== account.id) {
-    await store().update(K_PREVIOUS, prev.id);
     // Text typed but not sent goes back into Claude Code after the reload. Kept per workspace: every
     // window restarts on a switch, and only this one knows which conversation it belongs to.
     let draft = await readDraft().catch(() => '');
     if (!draft.trim()) draft = '';
     if (draft) log.info('Switch: carrying over the text typed in Claude Code (not sent)');
-    const text = draft || (resume ? t('continue') : '');
+    const text = note || draft || (resume ? t('continue') : '');
     if (text) {
-      await ctx.workspaceState.update(K_PENDING_PROMPT, { text, sessionId: resume || lastSessionId, at: Date.now(), from: prev.name, limit: !!resume });
+      await ctx.workspaceState.update(K_PENDING_PROMPT, {
+        text, sessionId: noteSession || resume || lastSessionId, at: Date.now(), from: prev.name,
+        limit: !!resume, note: !!note, draft: note ? draft : '',
+      });
     }
+    const compacted = reload ? await compactBeforeSwitch(prev, account, resume) : null;
+    await store().update(K_PREVIOUS, prev.id);
+    if (reload) await ctx.workspaceState.update(K_SWITCHED, { to: account.id, at: Date.now(), compacted });
+    // The 10-minute life of the text starts at the reload, not before a long compact.
+    const pending = ctx.workspaceState.get(K_PENDING_PROMPT);
+    if (text && pending) await ctx.workspaceState.update(K_PENDING_PROMPT, { ...pending, at: Date.now() });
   }
   await store().update(K_SELECTED, account.id);
   applyEnv(account);
+  switching = false; // the reload question below may stay open for long
   log.info(`Switched ${prev.name} → ${account.name}` + (reason ? ` (${reason})` : '') + ` · reload: ${reload ? cfg('reloadBehavior') : 'offered'}`);
   updateStatus();
   const msg = reason
@@ -233,11 +259,59 @@ async function selectAccount(account, reason, { reload = true, resume = '' } = {
   if (pick === reloadBtn) await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
+const K_SWITCHED = 'switched';
+const NEARLY_FULL = 98; // % used: too little left to compact on that account
+
+// Why the conversation of this window is not compacted before a switch; '' when it is.
+function noCompactReason(resume = '') {
+  if (!cfg('compactBeforeSwitch')) return 'turned off';
+  if (!cfg('shareHistory')) return 'history is not shared, so the conversation stays behind';
+  // Without a reload Claude Code keeps working on the long version it has in memory.
+  if (cfg('reloadBehavior') !== 'always') return 'the window does not reload by itself';
+  const id = resume || keepWarm.sessionId;
+  if (!id || keepWarm.sessionId !== id) return 'no conversation used in this window since it started';
+  if (keepWarm.context < compactMinContext()) return `the conversation is short (${keepWarm.context} tokens)`;
+  if (!resume && !keepWarm.endTurn) return 'Claude is not done with its turn';
+  return '';
+}
+const compactMinContext = () => Math.max(0, Number(cfg('compactBeforeSwitchMinContext') ?? 100000) || 0);
+
+// A shorter conversation makes the first answer on the new account cheap: that account has nothing cached.
+// Done by the account being left, or by the new one when the old one has no limit left for it.
+async function compactBeforeSwitch(from, to, resume) {
+  const why = noCompactReason(resume);
+  if (why) { log.info(`Compact before the switch: skipped, ${why}`); return null; }
+  const full = (a) => {
+    const d = limitsCache.get(a.id)?.data;
+    const u = d && project(d);
+    return !!u && Math.max(u.u5, u.u7) >= NEARLY_FULL;
+  };
+  const by = !resume && !full(from) ? from : continuesAcrossAccounts() && !full(to) ? to : null;
+  const bin = bundledClaude();
+  if (!by || !bin) { log.info(`Compact before the switch: skipped, ${bin ? 'no account has enough limit left' : 'Claude Code CLI not found'}`); return null; }
+  const sessionId = resume || keepWarm.sessionId;
+  const started = Date.now();
+  const res = await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification, cancellable: true,
+    title: t('Compacting the conversation ({0} tokens), then switching to {1}', formatTokens(keepWarm.context), to.name),
+  }, (progress, token) => {
+    progress.report({ message: t('Cancel switches without compacting.') });
+    return compactSession({
+      bin, configDir: by.dir || ORIGINAL_ENV, sessionId, cwd: folderPath(),
+      onCancel: (stop) => token.onCancellationRequested(stop),
+    });
+  });
+  if (res.error) log.warn(`Compact before the switch failed on ${by.name}, switching without it: ${res.error}`);
+  else if (res.cancelled) log.info('Compact before the switch: cancelled, switching without it');
+  else log.info(`Compacted on ${by.name} in ${Math.round((Date.now() - started) / 1e3)} s: ${res.pre} → ${res.post} tokens`);
+  return res.pre ? res : null;
+}
+
 async function maybeReload(msg) {
   const b = cfg('reloadBehavior');
   if (b === 'always') return vscode.commands.executeCommand('workbench.action.reloadWindow');
   if (b === 'never') {
-    vscode.window.showInformationMessage(t('{0} Reload the window for Claude Code to use the new account.', msg));
+    vscode.window.showInformationMessage(t('{0} Takes effect after the window reloads.', msg));
     return;
   }
   const reloadBtn = t('Reload');
@@ -828,10 +902,15 @@ async function startLimitWatcher(context) {
     for (const f of fs.readdirSync(sessionDir)) if (f.endsWith('.jsonl')) await tail.prime(path.join(sessionDir, f));
   } catch { /* no sessions yet */ }
 
+  watchingSessions = true;
   const onFile = async (uri) => {
     const entries = await tail.readNew(uri.fsPath);
     for (const o of entries) {
       const p = promptText(o);
+      // A message sent while Claude works is queued first.
+      if (delivery && o.sessionId && (!delivery.sessionId || o.sessionId === delivery.sessionId)
+        && (p === delivery.text || o.type === 'queue-operation')) delivered();
+      if (isAccountRefusal(o) && (Date.parse(o.timestamp) || Date.now()) > watchingSince) onAccountRefusal(o.sessionId);
       if (p) {
         if (p.includes(KEEP_WARM_MARK)) { keepWarm.pendingSince = 0; continue; } // our own ping arrived: not the user's prompt
         lastSessionId = o.sessionId || lastSessionId;
@@ -840,7 +919,7 @@ async function startLimitWatcher(context) {
       }
       noteCacheActivity(o);
     }
-    if (entries.length) scheduleKeepWarm();
+    if (entries.length) { scheduleKeepWarm(); runPlannedSwitch(); }
     // Only entries written since this window runs on this account: with shared history the session
     // files are shared, and the limit hit of the account switched away from must not count again.
     const hit = entries.find((o) => isRateLimitEntry(o) && (Date.parse(o.timestamp) || Date.now()) > watchingSince);
@@ -855,6 +934,53 @@ async function startLimitWatcher(context) {
   armResetReminder();
   const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(base), pattern));
   context.subscriptions.push(watcher, watcher.onDidChange(onFile), watcher.onDidCreate(onFile));
+}
+
+// Claude Code did not send the message: the conversation was started on another account.
+const isAccountRefusal = (o) => o?.isApiErrorMessage === true && o.apiErrorParams?.refusal === 'session_owner_profile';
+
+let lastRefusal = 0;
+async function onAccountRefusal(sessionId) {
+  log.warn(`Claude Code sent nothing: session ${sessionId} was started on another account (continuing across accounts: ${continuesAcrossAccounts() ? 'on' : 'off'})`);
+  if (Date.now() - lastRefusal < 60e3) return; // the copies Claude Code makes repeat it
+  lastRefusal = Date.now();
+  if (continuesAcrossAccounts()) {
+    // The variable reaches Claude Code only when it starts.
+    const reload = t('Reload window');
+    const pick = await vscode.window.showWarningMessage(t('Message not sent: this conversation started on another account. A reload lets Claude Code continue it here.'), reload);
+    if (pick === reload) await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    return;
+  }
+  if (!cfg('shareHistory')) return;
+  const allow = t('Allow and reload');
+  const pick = await vscode.window.showWarningMessage(t('Message not sent: this conversation started on another account. Continue conversations on any of your accounts?'), allow);
+  if (pick !== allow) return;
+  await vscode.workspace.getConfiguration('claudeAccounts').update('continueAcrossAccounts', true, vscode.ConfigurationTarget.Global);
+  applyEnv(selectedAccount());
+  await vscode.commands.executeCommand('workbench.action.reloadWindow');
+}
+
+// Typed keys can miss Claude Code, so "continue" counts as sent only once it shows up in the conversation.
+let watchingSessions = false;
+let delivery = null; // { sessionId, text, timer }
+function expectDelivery(sessionId, text = t('continue')) {
+  if (!watchingSessions) return;
+  if (delivery) clearTimeout(delivery.timer);
+  delivery = {
+    sessionId, text,
+    timer: setTimeout(async () => {
+      delivery = null;
+      log.warn('The message was typed but did not show up in the conversation');
+      const open = t('Open conversation');
+      const pick = await vscode.window.showWarningMessage(t('The message to continue did not reach Claude Code.'), open);
+      if (pick === open) await openInClaudeCode(sessionId, text);
+    }, 45e3),
+  };
+}
+function delivered() {
+  clearTimeout(delivery.timer);
+  delivery = null;
+  log.info('The message arrived in the conversation');
 }
 
 // The conversation the user last sent a prompt in.
@@ -903,7 +1029,11 @@ async function scheduleResetReminder(account, sessionId) {
     }
   }
   if (!best.at || best.at <= Date.now()) return;
-  await ctx.workspaceState.update(K_RESET_REMINDER, { accountId: best.account.id, sessionId, resetAt: best.at });
+  // A note Claude left for this conversation stays with it.
+  const old = ctx.workspaceState.get(K_RESET_REMINDER);
+  const kept = old?.note && (!sessionId || old.sessionId === sessionId) ? { note: old.note, sessionId: old.sessionId } : {};
+  await ctx.workspaceState.update(K_RESET_REMINDER, { accountId: best.account.id, sessionId, resetAt: best.at, ...kept });
+  updatePlanItem();
   log.info(`Waiting for the reset of "${best.account.name}" at ${new Date(best.at).toISOString()}`);
   armResetReminder();
 }
@@ -1040,7 +1170,7 @@ async function cmdTestScreenSaver() {
   if (s !== 'ok') return vscode.window.showWarningMessage(t('No screen saver is set in Windows (Personalization → Lock screen → Screen saver).'));
   await sleep(5000);
   const res = await autoContinue(undefined, { idleMs: 5000, open: false }).catch((e) => { log.warn('Screen saver test:', e?.message || e); return 'busy'; });
-  if (res !== 'sent') vscode.window.showWarningMessage(t('Not sent: there was keyboard/mouse input, or this window could not be brought to the front. Details in Show logs.'));
+  if (res !== 'sent') withLogs(vscode.window.showWarningMessage, t('Not sent: keyboard or mouse was used, or this window could not come to the front.'));
 }
 
 // Types text + Enter without losing what the user has typed in Claude Code's input: the draft is
@@ -1057,7 +1187,14 @@ async function typeKeepingDraft(text) {
     await sleep(300);
     const got = await vscode.env.clipboard.readText();
     if (got !== marker) draft = got;
-    await keys('type', sendKeysEscape(text) + '{ENTER}');
+    if (/^[a-z]+$/i.test(text) || text.startsWith(KEEP_WARM_MARK)) await keys('type', sendKeysEscape(text) + '{ENTER}');
+    else {
+      // Longer texts are pasted: typed one by one, an @ or / would open a suggestion list that takes the Enter.
+      await vscode.env.clipboard.writeText(text + ' ');
+      await keys('type', '^v');
+      await sleep(500);
+      await keys('type', '{ENTER}');
+    }
     if (!draft) return;
     await sleep(800);
     await vscode.env.clipboard.writeText(draft);
@@ -1109,8 +1246,9 @@ async function typeContinue(sessionId, { idleMs = autoContinueIdleMs(), open = t
   const needIdle = raisedAt ? Math.min(idleMs, Date.now() - raisedAt - 500) : idleMs;
   if (!vscode.window.state.focused) { log.info('Auto-continue: this window lost focus at the last check'); return 'busy'; }
   if ((await userIdleMs()) < needIdle) { log.info('Auto-continue: keyboard or mouse input at the last check'); return 'busy'; }
+  if (!text.startsWith(KEEP_WARM_MARK)) expectDelivery(sessionId, text); // pings have a check of their own
   await typeKeepingDraft(text);
-  log.info(`Auto-continue: sent "${text}" to session ${sessionId || '(open panel)'}`);
+  log.info(`Auto-continue: typed "${text}" into session ${sessionId || '(open panel)'}`);
   return 'sent';
 }
 
@@ -1122,7 +1260,18 @@ const keepWarmMinContext = () => Math.max(0, Number(cfg('experimental.keepCacheW
 const keepWarm = { pings: 0, sessionId: '', lastAt: 0, ttlMs: 60 * 60e3, context: 0, endTurn: false, timer: null, pendingSince: 0 };
 
 function noteCacheActivity(o) {
+  // Subagents have contexts and turns of their own; error entries carry zeros.
+  if (o?.isSidechain || o?.isApiErrorMessage) return;
+  if (o?.subtype === 'compact_boundary') {
+    keepWarm.context = o.compactMetadata?.postTokens ?? keepWarm.context;
+    return;
+  }
   if (o?.type === 'user' && !o.isMeta) keepWarm.endTurn = false;
+  if (o?.sessionId && (o.type === 'user' || o.type === 'assistant')) {
+    sessions.set(o.sessionId, { at: Date.now(), done: o.type === 'assistant' && o.message?.stop_reason === 'end_turn' });
+    // The tool call in the log tells which conversation asked for the switch.
+    if (o.type === 'assistant' && (o.message?.content || []).some?.((c) => c?.type === 'tool_use' && [`mcp__${mcp.NAME}__switch_account`, `mcp__${mcp.NAME}__continue_after_reset`].includes(c.name))) toolCaller = o.sessionId;
+  }
   const u = o?.type === 'assistant' && o.message?.usage;
   if (!u) return;
   keepWarm.lastAt = Date.parse(o.timestamp) || Date.now();
@@ -1146,7 +1295,8 @@ function scheduleKeepWarm() {
 async function keepWarmTick() {
   const max = cfg('experimental.keepCacheWarmPings') ?? 2;
   const why =
-    keepWarm.pings >= max ? `already ${keepWarm.pings} ping(s) since your last prompt`
+    switching ? 'switching accounts'
+    : keepWarm.pings >= max ? `already ${keepWarm.pings} ping(s) since your last prompt`
     : keepWarm.context < keepWarmMinContext() ? `context is small (${keepWarm.context} tokens)`
     : !keepWarm.endTurn ? 'Claude is not done with its turn'
     : Date.now() > keepWarm.lastAt + keepWarm.ttlMs ? 'cache already expired'
@@ -1184,7 +1334,7 @@ function retryKeepWarm() {
 }
 
 // Tries now and then every minute until the user is idle, for up to a few hours.
-function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS } = {}, onSent) {
+function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue') } = {}, onSent) {
   stopAutoContinue();
   const run = { cancelled: false, sent: false, pending: null };
   autoContinueRun = run;
@@ -1194,7 +1344,7 @@ function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS } = {}, onSent) {
     autoContinueTimer = null;
     if (run.cancelled) return;
     if (!logged) { logged = true; log.info(`Auto-continue: waiting until keyboard and mouse are idle for ${Math.round(autoContinueIdleMs() / 1e3)} s, checking every minute`); }
-    run.pending = autoContinue(sessionId).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
+    run.pending = autoContinue(sessionId, { text }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
     const res = await run.pending;
     run.pending = null;
     if (res === 'sent') { run.sent = true; if (autoContinueRun === run) autoContinueRun = null; return onSent(); }
@@ -1214,7 +1364,7 @@ function stopAutoContinue() {
 
 // The notification's Continue button: the user is at the keyboard, so "continue" is sent now
 // (no idle wait). Waits for a check that may be typing already, so it is never sent twice.
-async function continueClicked(run, sessionId) {
+async function continueClicked(run, sessionId, text = t('continue')) {
   stopAutoContinue();
   if (run.pending) await run.pending;
   if (run.sent) return;
@@ -1227,8 +1377,9 @@ async function continueClicked(run, sessionId) {
         await vscode.commands.executeCommand('claude-vscode.focus');
         await sleep(700);
         if (vscode.window.state.focused) {
-          await typeKeepingDraft(t('continue'));
-          log.info(`Continue clicked: sent "continue" to session ${sessionId || '(open panel)'}`);
+          expectDelivery(sessionId, text);
+          await typeKeepingDraft(text);
+          log.info(`Continue clicked: typed the message into session ${sessionId || '(open panel)'}`);
           return;
         }
         log.info('Continue clicked: this window is not in front, putting "continue" in the input box instead');
@@ -1237,7 +1388,7 @@ async function continueClicked(run, sessionId) {
       } finally { release(); }
     }
   }
-  await openInClaudeCode(sessionId, t('continue'));
+  await openInClaudeCode(sessionId, text);
 }
 
 // Test of the keystroke path: after a countdown, types "continue" + Enter into the Claude Code
@@ -1250,7 +1401,7 @@ async function cmdTestAutoContinue() {
   if (!ok) return;
   await sleep(10000);
   const res = await autoContinue(undefined, { idleMs: 5000, open: false }).catch((e) => { log.warn('Auto-continue test:', e?.message || e); return 'busy'; });
-  if (res !== 'sent') vscode.window.showWarningMessage(t('Not sent: there was keyboard/mouse input, or this window could not be brought to the front. Details in Show logs.'));
+  if (res !== 'sent') withLogs(vscode.window.showWarningMessage, t('Not sent: keyboard or mouse was used, or this window could not come to the front.'));
 }
 
 // Long waits (a weekly reset is days away) can drift across sleep, so the minute timer checks too.
@@ -1267,9 +1418,18 @@ async function fireResetReminder() {
   const r = ctx.workspaceState.get(K_RESET_REMINDER);
   await ctx.workspaceState.update(K_RESET_REMINDER, undefined);
   reminderFiring = false;
+  updatePlanItem();
   if (!r) return;
   if (Date.now() - r.resetAt > 6 * 3600e3) return; // stale after a long time closed
-  if (r.accountId !== selectedAccount().id) {
+  const text = r.note || t('continue');
+  if (r.note && r.accountId !== selectedAccount().id) {
+    // Agreed when Claude planned it. With room on the current account there is no need to move.
+    const target = allAccounts().find((a) => a.id === r.accountId);
+    const u = usedBy(selectedAccount());
+    if (target && (!u || Math.max(u.u5, u.u7) >= 85)) {
+      return selectAccount(target, t('its usage limit reset first'), { note: r.note, noteSession: r.sessionId });
+    }
+  } else if (r.accountId !== selectedAccount().id) {
     // Another account freed up first: switch to it if the current one is still used up; the new
     // window then continues the conversation (see restorePendingPrompt).
     const target = allAccounts().find((a) => a.id === r.accountId);
@@ -1277,24 +1437,28 @@ async function fireResetReminder() {
     return selectAccount(target, t('its usage limit reset first, switched automatically'), { resume: r.sessionId });
   }
   if (!r.sessionId) return; // the limit cut off no prompt: nothing to continue
+  if (!r.note && keepWarm.sessionId === r.sessionId && keepWarm.lastAt > r.resetAt) {
+    log.info('Limit reset: the conversation already goes on (Claude Code continues by itself), nothing to send');
+    return;
+  }
   const name = selectedAccount().name;
-  const go = t('Continue');
+  const go = t('Continue now');
   if (cfg('experimental.autoContinue') && process.platform === 'win32') {
-    const run = startAutoContinue(r.sessionId, {}, () =>
-      vscode.window.setStatusBarMessage(t('The usage limit of "{0}" has reset. Sent "continue" to Claude Code (experimental).', name), 15e3));
+    const run = startAutoContinue(r.sessionId, { text }, () =>
+      vscode.window.setStatusBarMessage(t('$(play) {0}: limit reset, conversation continued', name), 15e3));
     const pick = await vscode.window.showInformationMessage(
-      t('The usage limit of "{0}" has reset. "continue" will be sent once keyboard and mouse are idle for {1}.', name, idleText(autoContinueIdleMs())), go, t('Cancel'));
+      t('{0}: limit reset. The conversation continues once you are idle for {1}.', name, idleText(autoContinueIdleMs())), go, t('Don\'t continue'));
     if (run.sent || (!run.pending && autoContinueRun !== run)) return; // already sent, given up or replaced
-    if (pick === go) return continueClicked(run, r.sessionId);
+    if (pick === go) return continueClicked(run, r.sessionId, text);
     stopAutoContinue();
     return;
   }
   const pick = await vscode.window.showInformationMessage(
-    t('The usage limit of "{0}" has reset. Continue the interrupted conversation?', name), go);
-  if (pick === go) await openInClaudeCode(r.sessionId, t('continue'));
+    t('{0}: limit reset. Your interrupted conversation can go on.', name), go);
+  if (pick === go) await openInClaudeCode(r.sessionId, text);
 }
 function promptText(o) {
-  if (o?.type !== 'user' || o.isMeta || o.message?.role !== 'user') return '';
+  if (o?.type !== 'user' || o.isMeta || o.isCompactSummary || o.isSidechain || o.message?.role !== 'user') return '';
   const c = o.message.content;
   const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : '';
   return text.trim().startsWith('<') ? '' : text.trim(); // skips command and system wrappers
@@ -1311,11 +1475,31 @@ function autoSwitchTarget(others) {
   return others.map((a) => ({ a, w: worst(a) })).filter((x) => x.w < 100).sort((x, y) => x.w - y.w)[0]?.a;
 }
 
-// dd.mm.yyyy, hh:mm in local time.
-function fmtDateTime(ms) {
-  const d = new Date(ms);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}, ${p(d.getHours())}:${p(d.getMinutes())}`;
+// Once per limit window: while there is still limit left to compact with, offer the switch.
+const K_NEAR_LIMIT = 'nearLimitShown';
+async function checkNearLimit() {
+  const from = Number(cfg('warnAtPercent') ?? 90);
+  if (!cfg('suggestSwitchOnLimit') || !from || switching) return;
+  // Only in a window where Claude Code was used in the last half hour and is not in the middle of a turn.
+  if (Date.now() - keepWarm.lastAt > 30 * 60e3 || !keepWarm.endTurn) return;
+  const cur = selectedAccount();
+  const e = limitsCache.get(cur.id);
+  if (!e?.data || e.stale || e.error) return;
+  const u = project(e.data);
+  const w = notices.tightest(u);
+  if (w.pct < from || w.pct >= 100 || (w.reset && w.reset - Date.now() < 10 * 60e3)) return;
+  const key = `${cur.id} ${w.label} ${Math.round((w.reset || 0) / 600e3)}`; // the reset time jitters a little
+  if (ctx.workspaceState.get(K_NEAR_LIMIT) === key) return;
+  const known = allAccounts().filter((a) => a.id !== cur.id && identityOf(a)?.loggedIn !== false && limitsCache.get(a.id)?.data);
+  const target = autoSwitchTarget(known);
+  const tu = target && project(limitsCache.get(target.id).data);
+  if (!target || Math.max(tu.u5, tu.u7) > w.pct - 20) return; // no better account
+  await ctx.workspaceState.update(K_NEAR_LIMIT, key);
+  log.info(`Near the limit: ${cur.name} at ${w.pct}% (${w.label}), offering ${target.name}`);
+  const go = notices.switchButton(target.name, tu);
+  const compacts = !noCompactReason() && w.pct < NEARLY_FULL;
+  const pick = await vscode.window.showInformationMessage(notices.nearLimit(cur.name, u, { compacts }), go);
+  if (pick === go) await selectAccount(target, t('close to the usage limit'));
 }
 
 // Known numbers only (cached from any window): an account without them is not called drained.
@@ -1351,6 +1535,8 @@ async function onLimitReached(account, interrupted) {
   lastLimitPrompt = Date.now();
   const others = allAccounts().filter((a) => a.id !== account.id && identityOf(a)?.loggedIn !== false);
   if (!others.length) return;
+  await refreshLimits({ force: true }); // the numbers can be a minute old, from before the hit
+  const usage = (a) => { const d = limitsCache.get(a.id)?.data; return d ? project(d) : null; };
   const target = cfg('autoSwitchOnLimit') && autoSwitchTarget(others);
   if (target) {
     return selectAccount(target, t('usage limit reached, switched automatically'), { resume: interrupted });
@@ -1363,19 +1549,308 @@ async function onLimitReached(account, interrupted) {
       .map((a) => ({ a, at: usableAgainAt(limitsCache.get(a.id)?.data || {}) }))
       .filter((x) => x.at > Date.now()).sort((x, y) => x.at - y.at)[0];
     log.info(`All accounts have their usage limit used up${free ? `; first free: ${free.a.name} at ${new Date(free.at).toISOString()}` : ''}`);
-    const when = free ? t(' The first one free again: "{0}" at {1}.', free.a.name, fmtDateTime(free.at)) : '';
-    const next = interrupted && cfg('remindOnLimitReset') ? ' ' + t('The conversation will be continued then.') : '';
-    vscode.window.showWarningMessage(t('All accounts have hit their usage limit.') + when + next);
+    vscode.window.showWarningMessage(notices.allUsedUp(free && { name: free.a.name, at: free.at },
+      !!(interrupted && cfg('remindOnLimitReset') && cfg('experimental.autoContinue') && process.platform === 'win32')));
     return;
   }
   if (!cfg('suggestSwitchOnLimit')) return;
-  const buttons = others.slice(0, 2).map((a) => ({ title: t('Switch to {0}', a.name), account: a }));
-  if (others.length > 2) buttons.push({ title: t('Choose...') });
-  const tip = cfg('shareHistory') ? '' : ' ' + t('Tip: turn on shared history to continue the same conversation in the other account.');
-  const pick = await vscode.window.showWarningMessage(t('Account "{0}" hit its usage limit.', account.name) + tip, ...buttons);
+  // The account with the most headroom first; used-up ones are not offered.
+  const best = autoSwitchTarget(others);
+  const usable = others.filter((a) => !isDrained(a)).sort((a, b) => (b === best) - (a === best));
+  const buttons = usable.slice(0, 2).map((a) => ({ title: notices.switchButton(a.name, usage(a)), account: a }));
+  if (usable.length > 2) buttons.push({ title: t('Other account...') });
+  const tip = cfg('shareHistory') ? '' : ' ' + t('Shared history would let the other account continue this conversation.');
+  const pick = await vscode.window.showWarningMessage(notices.limitHit(account.name, usage(account)) + tip, ...buttons);
   if (!pick) return;
-  if (pick.account) return selectAccount(pick.account, t('usage limit reached'));
+  if (pick.account) return selectAccount(pick.account, t('usage limit reached'), { resume: interrupted });
   return cmdSwitch();
+}
+
+// ───────────────────────── tools for Claude ─────────────────────────
+
+let toolsUrl = '';
+let toolsServer = null;
+const sessions = new Map(); // conversations of this window: id -> { at, done }
+let toolCaller = ''; // the conversation that last called switch_account
+let plannedSwitch = null; // { account, reason, note, at }: runs when Claude ends its turn
+let lastToolSwitch = 0;
+const K_TOOL_SWITCH = 'lastToolSwitch';
+const TOOL_SWITCH_PAUSE = 10 * 60e3; // no going back and forth
+const toolsMode = () => cfg('claudeTools') || 'off';
+const toolAccounts = () => {
+  const only = (cfg('claudeToolsAccounts') || []).map((s) => String(s).toLowerCase());
+  return allAccounts().filter((a) => !only.length || only.includes(a.name.toLowerCase()) || only.includes(a.id.toLowerCase()));
+};
+
+function startTools() {
+  if (toolsServer || toolsMode() === 'off') return;
+  toolsServer = mcp.startMcpServer({
+    version: ctx.extension.packageJSON.version,
+    handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, limit_notice: toolNotice },
+    onAddress: (url) => { const again = !!toolsUrl; toolsUrl = url; if (again) applyEnv(selectedAccount()); },
+    log: (m) => log.warn(m),
+  });
+}
+function stopTools() {
+  if (toolsServer) toolsServer.stop();
+  toolsServer = null;
+  toolsUrl = '';
+  plannedSwitch = null;
+  pendingAsk = null;
+  updatePlanItem();
+}
+// Claude Code reads its MCP servers from each account's .claude.json.
+function registerTools() {
+  const on = toolsMode() !== 'off';
+  const proxy = storageDir('mcp-proxy.js');
+  if (on) {
+    fs.mkdirSync(path.dirname(proxy), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'lib', 'mcp-proxy.js'), proxy);
+  }
+  const entry = on ? mcp.serverEntry(process.execPath, proxy) : null;
+  for (const a of allAccounts()) {
+    const settings = path.join(configDirOf(a), 'settings.json');
+    try {
+      if (mcp.registerHook(settings, on)) log.info(`Limit notices for Claude ${on ? 'added to' : 'removed from'} ${settings}`);
+    } catch (e) { log.warn(`Limit notices for Claude: ${settings} not changed: ${e.message}`); }
+    const { dir, legacy } = identityArgs(a);
+    const file = legacy || path.join(dir, '.claude.json');
+    try {
+      if (mcp.registerIn(file, entry)) log.info(`Tools for Claude ${on ? 'added to' : 'removed from'} ${file}`);
+    } catch (e) { log.warn(`Tools for Claude: ${file} not changed: ${e.message}`); }
+  }
+}
+async function onToolsSetting() {
+  if (toolsMode() === 'off') stopTools(); else startTools();
+  registerTools();
+  applyEnv(selectedAccount());
+  if (toolsMode() === 'off') return;
+  const reload = t('Reload window');
+  if (await vscode.window.showInformationMessage(t('Claude can use the account tools after a reload. Reload your other VS Code windows too.'), reload) === reload) {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+}
+
+async function toolStatus() {
+  await refreshLimits();
+  const cur = selectedAccount();
+  const now = Date.now();
+  const win = (pct, reset) => ({ used_percent: pct, ...(reset ? { resets_at: notices.fmtWhen(reset), resets_in: notices.fmtLeft(reset) } : {}) });
+  const allowed = new Set(toolAccounts().map((a) => a.id));
+  const accounts = allAccounts().filter((a) => a.id === cur.id || allowed.has(a.id)).map((a) => {
+    const e = limitsCache.get(a.id) || {};
+    const out = { name: a.name, current: a.id === cur.id };
+    if (identityOf(a)?.plan) out.plan = identityOf(a).plan;
+    if (identityOf(a)?.loggedIn === false || e.loggedOut) return { ...out, logged_in: false };
+    if (!e.data) return { ...out, limits: 'unknown' };
+    const u = project(e.data);
+    return {
+      ...out, five_hour: { ...win(u.u5, u.r5), ...(paceFullAt(a) ? { used_up_at_this_pace_in: notices.fmtLeft(paceFullAt(a)) } : {}) }, week: win(u.u7, u.r7),
+      checked_minutes_ago: Math.round((now - e.data.at) / 60e3), ...(e.stale || e.error ? { may_be_outdated: true } : {}),
+    };
+  });
+  const best = autoSwitchTarget(toolAccounts().filter((a) => a.id !== cur.id && identityOf(a)?.loggedIn !== false && limitsCache.get(a.id)?.data));
+  return {
+    accounts, most_left_elsewhere: best?.name || null,
+    switching: toolsMode() === 'auto' ? 'allowed without asking the user' : 'the user is asked first',
+    ...(plannedSwitch ? { switch_planned_to: plannedSwitch.account.name } : {}),
+  };
+}
+
+const roomiest = () => {
+  const cur = selectedAccount();
+  return autoSwitchTarget(toolAccounts().filter((a) => a.id !== cur.id && identityOf(a)?.loggedIn !== false && limitsCache.get(a.id)?.data));
+};
+const usedBy = (a) => { const d = limitsCache.get(a.id)?.data; return d ? project(d) : null; };
+
+// Runs after every tool call of Claude (a hook), so it only looks at numbers already read. Speaks up
+// once at 85% and once at 95% per conversation and limit window; {} means nothing to say.
+const NOTICE_LEVELS = [85, 95];
+const noticed = new Map(); // conversation -> { key, level }
+async function toolNotice({ session, agent }) {
+  if (agent || !session || plannedSwitch) return {}; // a subagent cannot act on it
+  const cur = selectedAccount();
+  const e = limitsCache.get(cur.id);
+  if (!e?.data || e.stale) return {};
+  const u = project(e.data);
+  const w = notices.tightest(u);
+  if (w.reset && w.reset - Date.now() < 10 * 60e3) return {};
+  const level = NOTICE_LEVELS.filter((n) => w.pct >= n).length;
+  const key = `${cur.id} ${w.label} ${Math.round((w.reset || 0) / 600e3)}`;
+  const seen = noticed.get(session);
+  if (!level || (seen?.key === key && seen.level >= level)) return {};
+  noticed.set(session, { key, level });
+  const best = roomiest();
+  const bu = best && usedBy(best);
+  const better = bu && Math.max(bu.u5, bu.u7) <= w.pct - 20;
+  const advice = better ? `${best.name} has the most left (${Math.max(bu.u5, bu.u7)}% used). If much work remains, finish the current step and call switch_account.`
+    : 'No other account has clearly more left. Save your progress; if the work must go on, call continue_after_reset.';
+  log.info(`Told Claude about the limit: ${cur.name} at ${w.pct}% (${w.label})`);
+  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `[Switchboard] ${notices.nearLimit(cur.name, u)} ${advice}` } };
+}
+
+// When an account has room again: now, or after the resets of its (nearly) full windows. null = unknown.
+function roomAt(a) {
+  const u = usedBy(a);
+  if (!u) return null;
+  const full = [u.u5 >= 85 && u.r5, u.u7 >= 85 && u.r7].filter((x) => x !== false);
+  if (full.some((x) => !x)) return null;
+  return full.length ? Math.max(...full) : Date.now();
+}
+
+async function toolContinueLater({ continue_with: next }) {
+  if (!cfg('shareHistory')) return { error: 'History is not shared between accounts, so the conversation cannot be continued later.' };
+  await refreshLimits();
+  const cur = selectedAccount();
+  const list = [cur, ...toolAccounts().filter((a) => a.id !== cur.id && identityOf(a)?.loggedIn !== false)]
+    .map((a) => ({ a, at: roomAt(a) })).filter((x) => x.at).sort((x, y) => x.at - y.at);
+  const first = list[0];
+  if (!first) return { error: 'The reset times are not known right now.' };
+  if (first.at <= Date.now() + 60e3) {
+    return { error: first.a.id === cur.id ? `${cur.name} still has room. Go on working.` : `${first.a.name} has room now: use switch_account.` };
+  }
+  if (first.a.id !== cur.id && toolsMode() !== 'auto') {
+    if (pendingAsk) return { error: 'The user has not answered the previous question yet.' };
+    const asked = askUser(t('Claude asks to go on with {0} at {1}, when its limit resets.', first.a.name, notices.fmtWhen(first.at)), t('Claude: go on with {0} later?', first.a.name), t('Allow'));
+    const answer = await Promise.race([asked, sleep(120e3)]);
+    if (!answer && pendingAsk) pendingAsk.done('no'); // too late to matter: the plan below is made without it
+    if (answer !== 'yes') {
+      const own = list.find((x) => x.a.id === cur.id);
+      if (!own) return { status: 'declined', what_now: 'Save your progress and end your turn.' };
+      first.a = cur;
+      first.at = own.at;
+    }
+  }
+  const note = mcp.plain(`[Switchboard] The limit of ${first.a.name} has reset. Your note for going on: ${next}`, 3000);
+  await ctx.workspaceState.update(K_RESET_REMINDER, { accountId: first.a.id, sessionId: toolCaller || lastSessionId, resetAt: first.at, note });
+  armResetReminder();
+  updatePlanItem();
+  log.info(`Claude goes on after the reset of "${first.a.name}" at ${new Date(first.at).toISOString()}`);
+  const types = cfg('experimental.autoContinue') && process.platform === 'win32';
+  return {
+    status: 'planned', continues_at: notices.fmtWhen(first.at), on_account: first.a.name,
+    what_now: 'Save your progress and end your turn.',
+    after: types ? 'Your note is sent to you once the user is idle.' : 'The user gets a notification and sends your note.',
+  };
+}
+
+// What is planned, in the status bar; a click cancels it.
+let planItem = null;
+function updatePlanItem() {
+  if (!planItem) return;
+  const r = ctx.workspaceState.get(K_RESET_REMINDER);
+  const later = r && (r.note || r.sessionId) && allAccounts().find((a) => a.id === r.accountId);
+  planItem.backgroundColor = pendingAsk ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+  if (pendingAsk) {
+    planItem.text = `$(question) ${pendingAsk.short}`;
+    planItem.tooltip = pendingAsk.text;
+  } else if (plannedSwitch) {
+    planItem.text = `$(arrow-swap) ${t('{0} after this turn', plannedSwitch.account.name)}`;
+    planItem.tooltip = t('Claude switches to {0} when it finishes: {1}. Click to cancel.', plannedSwitch.account.name, plannedSwitch.reason);
+  } else if (later) {
+    planItem.text = `$(clock) ${t('continues {0} on {1}', notices.fmtWhen(r.resetAt), later.name)}`;
+    planItem.tooltip = t('The conversation continues when the limit of {0} resets. Click to cancel.', later.name);
+  } else return planItem.hide();
+  planItem.show();
+}
+async function cmdCancelPlan() {
+  if (pendingAsk) {
+    const ask = pendingAsk;
+    const b = await vscode.window.showInformationMessage(ask.text, { modal: true }, ask.yes, ask.no);
+    if (b) ask.done(b === ask.yes ? 'yes' : 'no'); // closed without an answer: the question stays
+    return;
+  }
+  if (plannedSwitch) plannedSwitch = null;
+  else {
+    await ctx.workspaceState.update(K_RESET_REMINDER, undefined);
+    if (resetTimer) clearTimeout(resetTimer);
+    stopAutoContinue();
+  }
+  log.info('Plan cancelled by the user');
+  updatePlanItem();
+  vscode.window.setStatusBarMessage(t('$(check) Cancelled'), 5e3);
+}
+
+// A question from Claude. VS Code hides a notification after some seconds, so the question also stays in
+// the status bar until it is answered. Resolves to 'yes' or 'no'.
+let pendingAsk = null;
+function askUser(text, short, yes, no = t('Not now')) {
+  return new Promise((resolve) => {
+    const ask = { text, short, yes, no };
+    ask.done = (v) => {
+      if (pendingAsk !== ask) return; // already answered in the other place
+      pendingAsk = null;
+      updatePlanItem();
+      resolve(v);
+    };
+    pendingAsk = ask;
+    updatePlanItem();
+    vscode.window.showInformationMessage(text, yes, no).then((b) => ask.done(b === yes ? 'yes' : 'no'));
+  });
+}
+
+async function toolSwitch({ account, reason, continue_with: next }) {
+  const cur = selectedAccount();
+  const want = account.trim().toLowerCase();
+  const target = toolAccounts().find((a) => a.name.toLowerCase() === want || a.id.toLowerCase() === want);
+  if (!target) return { error: `No account "${mcp.plain(account, 60)}" that you may switch to. Available: ${toolAccounts().map((a) => a.name).join(', ')}` };
+  if (target.id === cur.id) return { error: `Already on ${cur.name}.` };
+  if (pendingAsk) return { error: 'The user has not answered the previous question yet. Go on with your work.' };
+  if (plannedSwitch) return { error: `A switch to ${plannedSwitch.account.name} is already planned. End your turn.` };
+  if (identityOf(target)?.loggedIn === false) return { error: `${target.name} is logged out; only the user can log in.` };
+  await refreshLimits();
+  const u = limitsCache.get(target.id)?.data && project(limitsCache.get(target.id).data);
+  if (u && Math.max(u.u5, u.u7) >= 95) return { error: `${target.name} is nearly used up too (${Math.max(u.u5, u.u7)}%).` };
+  const since = Date.now() - Math.max(lastToolSwitch, ctx.workspaceState.get(K_TOOL_SWITCH) || 0);
+  if (toolsMode() === 'auto' && since < TOOL_SWITCH_PAUSE && !currentExhausted()) return { error: `You switched ${Math.round(since / 60e3)} min ago. Stay on ${cur.name} for now.` };
+
+  const plan = { account: target, reason: mcp.forNotice(reason), note: mcp.plain(`[Switchboard] You switched from ${cur.name} to ${target.name}. Your note for going on: ${next}`, 3000), at: Date.now() };
+  const accept = () => {
+    plan.at = Date.now();
+    plannedSwitch = plan;
+    updatePlanItem();
+    log.info(`Claude plans a switch to ${target.name}: ${plan.reason}`);
+  };
+  const types = cfg('shareHistory') && cfg('experimental.autoContinue') && process.platform === 'win32';
+  const accepted = {
+    status: 'planned', what_now: 'End your turn now, without starting anything new. The window then reloads on the new account.',
+    after: types ? 'Your note is sent to you once the user is idle.'
+      : cfg('shareHistory') ? 'Your note waits in the input box until the user presses Enter.'
+        : 'History is not shared between accounts: a new conversation opens with only your note, so put everything important in it.',
+  };
+  if (toolsMode() === 'auto') {
+    accept();
+    vscode.window.showInformationMessage(t('Claude switches to {0} when it finishes: {1}.', target.name, plan.reason), t('Cancel'))
+      .then((b) => { if (b && plannedSwitch === plan) { plannedSwitch = null; updatePlanItem(); log.info('Planned switch cancelled by the user'); } });
+    return accepted;
+  }
+  const yes = notices.switchButton(target.name, u);
+  let late = false;
+  const asked = askUser(t('Claude asks to switch to {0}: {1}.', target.name, plan.reason), t('Claude: switch to {0}?', target.name), yes)
+    .then((b) => {
+      if (b === 'yes' && !plannedSwitch) { accept(); if (late) runPlannedSwitch(); }
+      return b;
+    });
+  const answer = await Promise.race([asked, sleep(120e3).then(() => 'none')]);
+  if (answer === 'yes') return accepted;
+  if (answer === 'no') return { status: 'declined', what_now: 'The user wants to stay on this account. Do not ask again for this task.' };
+  late = true;
+  return { status: 'no answer yet', what_now: 'Go on with your work. If the user accepts later, the switch happens when you end a turn.' };
+}
+
+// Waits until no conversation of this window is in the middle of a turn: the reload would cut it off.
+function runPlannedSwitch() {
+  const p = plannedSwitch;
+  if (!p || switching) return;
+  if (Date.now() - p.at > 60 * 60e3) { plannedSwitch = null; updatePlanItem(); log.info('Planned switch dropped after an hour'); return; }
+  const busy = [...sessions.values()].some((s) => !s.done && Date.now() - s.at < 10 * 60e3);
+  if (busy) return;
+  plannedSwitch = null;
+  updatePlanItem();
+  lastToolSwitch = Date.now();
+  ctx.workspaceState.update(K_TOOL_SWITCH, lastToolSwitch);
+  // A moment for Claude Code to finish writing the turn.
+  setTimeout(() => selectAccount(p.account, t('asked by Claude: {0}', p.reason), { note: p.note, noteSession: toolCaller || lastSessionId }).catch(showError), 1500);
 }
 
 // ───────────────────────── UI ─────────────────────────
@@ -1464,12 +1939,16 @@ function renderAccountItems() {
     // with the numbers and the account keeps its own color.
     const warn = worst >= 90 ? 'statusBarItem.errorBackground' : worst >= 75 ? 'statusBarItem.warningBackground' : null;
     prevWarn = !!warn;
-    item.text = `${icon} ${name}` + (loggedOut ? ` $(sign-in) ${t('log in')}` : warn ? '' : data ? ` ${limitsText(data)}` : !cfg('planLimits') ? '' : error ? ' $(warning)' : ' …');
+    item.text = `${icon} ${name}${!loggedOut && loginEnds(a)?.soon ? ' $(key)' : ''}` + (loggedOut ? ` $(sign-in) ${t('log in')}` : warn ? '' : data ? ` ${limitsText(data)}` : !cfg('planLimits') ? '' : error ? ' $(warning)' : ' …');
     // Last known numbers of an unused account: account color dimmed out, no warning.
     item.color = stale && data ? new vscode.ThemeColor('disabledForeground') : themeColor(a.color);
     const md = new vscode.MarkdownString(`**${name}**${isCur ? ' — ' + t('active') : ''}\n\n`, true);
     if (loggedOut) md.appendMarkdown(`$(sign-in) ${t('Logged out. Click to log in.')}\n\n`);
     if (data) md.appendMarkdown(limitsTable(data) + `\n\n${t('checked')} ${fmtClock(data.at)}\n\n`);
+    const full = data && !stale && paceFullAt(a);
+    if (full) md.appendMarkdown(`$(flame) ${t('At this pace the 5-hour limit is used up in {0}.', notices.fmtLeft(full))}\n\n`);
+    const ends = !loggedOut && loginEnds(a);
+    if (ends) md.appendMarkdown(`$(key) ${ends.soon ? t('The login ends soon: log in again by {0} (More > Manage accounts).', notices.fmtDay(ends.by)) : t('Log in again by {0}.', notices.fmtDay(ends.by))}\n\n`);
     if (stale) {
       md.appendMarkdown(`$(history) ${data
         ? t('Last known numbers: the login renews only while this account is in use. Windows whose reset time passed are shown as 0%.')
@@ -1500,10 +1979,43 @@ function renderAccountItems() {
 const LIMITS_TTL = 50e3; // a bit under the 1-minute interval
 const limitsFile = () => path.join(ctx.globalStorageUri.fsPath, 'limits.json');
 
+// Claude Code ends a login up to 3 days before the date it stores, so the day to go by is earlier.
+const DAY = 24 * 3600e3;
+function loginEnds(a) {
+  const at = identityOf(a)?.loginEnds;
+  if (!at || at < Date.now()) return null;
+  const by = at - 3 * DAY;
+  return { by, soon: by - Date.now() < 3 * DAY };
+}
+// Once a day per account, in one window: Claude Code itself only warns about the account in use.
+const K_LOGIN_WARNED = 'loginWarned';
+async function checkLogins() {
+  if (!vscode.window.state.focused) return;
+  for (const a of allAccounts()) {
+    if (identityOf(a)?.loggedIn === false) continue;
+    const ends = loginEnds(a);
+    const today = notices.fmtDay(Date.now());
+    const warned = ctx.globalState.get(K_LOGIN_WARNED) || {};
+    if (!ends?.soon || warned[a.id] === today) continue;
+    await ctx.globalState.update(K_LOGIN_WARNED, { ...warned, [a.id]: today });
+    const go = t('Log in again');
+    const overdue = ends.by <= Date.now();
+    vscode.window.showInformationMessage(overdue ? t('{0}: the login ends any day now.', a.name) : t('{0}: the login ends soon. Log in again by {1}.', a.name, notices.fmtDay(ends.by)), go)
+      .then((b) => b === go && loginTerminal(a));
+  }
+}
+
 function readSharedLimits() {
   try { return JSON.parse(fs.readFileSync(limitsFile(), 'utf8')); } catch { return {}; }
 }
 
+const samples = new Map(); // id -> numbers of the last hour
+// When the 5-hour limit runs out at the current pace; null when it does not before the reset.
+const paceFullAt = (a) => {
+  const d = limitsCache.get(a.id)?.data;
+  const at = d && fullAt(samples.get(a.id), project(d));
+  return at && at > Date.now() ? at : null;
+};
 let limitsRunning = false;
 async function refreshLimits({ force = false } = {}) {
   if (limitsRunning || !cfg('planLimits')) return;
@@ -1517,6 +2029,7 @@ async function refreshLimits({ force = false } = {}) {
       // and checking an expired one is local, without a request.
       if (!force && s && !s.entry?.stale && Date.now() - s.at < LIMITS_TTL) {
         limitsCache.set(a.id, s.entry);
+        samples.set(a.id, s.samples);
         return;
       }
       let entry;
@@ -1533,7 +2046,9 @@ async function refreshLimits({ force = false } = {}) {
         if (entry.error && entry.error !== limitsCache.get(a.id)?.error) log.warn(`Limits for ${a.name}: ${entry.error}`);
       }
       limitsCache.set(a.id, entry);
-      shared[dir] = { at: Date.now(), entry };
+      const list = entry.data && !entry.stale && !entry.error ? addSample(s?.samples, entry.data) : s?.samples;
+      samples.set(a.id, list);
+      shared[dir] = { at: Date.now(), entry, samples: list };
     }));
     fs.mkdirSync(path.dirname(limitsFile()), { recursive: true });
     fs.writeFileSync(limitsFile(), JSON.stringify(shared));
@@ -1543,6 +2058,7 @@ async function refreshLimits({ force = false } = {}) {
     limitsRunning = false;
   }
   renderAccountItems();
+  checkNearLimit().catch((e) => log.warn('Near-limit check:', e?.message || e)); // not awaited: it waits for a click
 }
 
 // Claude Code rewrites .credentials.json when it renews the token (e.g. right after a switch),
@@ -1702,18 +2218,20 @@ function loginTerminal(account, command = cfg('loginCommand'), title = t('Claude
   // selected account's values, so set them again in the command itself.
   term.sendText(withEnv(env, command));
   // The terminal stays open after the CLI finishes, so also poll until the login state flips.
-  const was = identityOf(account)?.loggedIn;
+  // A renewed login of a logged-in account shows only as a new end date.
+  const state = () => { const i = identityOf(account); return `${!!i?.loggedIn} ${Math.round((i?.loginEnds || 0) / DAY)}`; };
+  const was = state();
   let n = 0;
   const poll = setInterval(async () => {
     await refreshIdentity(account).catch(() => null);
-    const now = identityOf(account)?.loggedIn;
+    const now = state();
     if (now !== was || ++n >= 36) {
       clearInterval(poll);
       updateStatus();
       refreshLimits({ force: true });
       // The Claude Code panel keeps the old login until the window reloads.
       if (now !== was && selectedAccount().id === account.id) {
-        maybeReload(now ? t('Logged in to "{0}".', account.name) : t('Logged out of "{0}".', account.name));
+        maybeReload(identityOf(account)?.loggedIn ? t('Logged in to "{0}".', account.name) : t('Logged out of "{0}".', account.name));
       }
     }
   }, 5000);
@@ -1860,6 +2378,9 @@ async function cmdManage() {
     identityOf(a)?.loggedIn === false
       ? { label: '$(sign-in) ' + t('Log in'), run: () => loginTerminal(a) }
       : { label: '$(sign-out) ' + t('Log out'), run: () => logout(a) },
+    ...(identityOf(a)?.loggedIn === false ? [] : [{
+      label: '$(key) ' + t('Log in again'), description: loginEnds(a) ? t('by {0}', notices.fmtDay(loginEnds(a).by)) : '', run: () => loginTerminal(a),
+    }]),
     { label: '$(edit) ' + t('Rename'), run: () => rename(a) },
     { label: '$(symbol-color) ' + t('Appearance (color, icon, image)'), run: () => cmdAppearance(a) },
     { label: '$(symbol-variable) ' + t('Environment variables'), run: () => cmdEditEnv(a) },
@@ -2288,6 +2809,17 @@ async function cmdImport({ prompt = false } = {}) {
 // CLAUDE_CONFIG_DIR it asks for permission every time. Allow them in the account's settings.json
 // (for a shared account that is the shared file, which then holds the rules of every shared account).
 // Absolute paths in rules start with //, e.g. //C:/Users/x (a form confirmed to work on Windows).
+// Rules earlier versions left behind: Write(...), which Claude Code ignores and warns about, next to the
+// same Edit(...), and rules of account folders that no longer exist. Only for folders in the accounts root.
+function uselessRule(rule, all) {
+  const m = /^(Write|Edit)\(\/\/(.+)\/(plans\/\*\*|projects\/\*\/memory\/\*\*)\)$/.exec(String(rule));
+  if (!m) return false;
+  const dir = process.platform === 'win32' ? m[2] : '/' + m[2];
+  if (!samePath(path.dirname(dir), accountsRoot())) return false;
+  if (m[1] === 'Write' && all.includes(`Edit${rule.slice(5)}`)) return true;
+  return !dir.includes('*') && fs.existsSync(accountsRoot()) && !fs.existsSync(dir);
+}
+
 function allowConfigDirWrites(dir) {
   const f = path.join(dir, 'settings.json');
   let j = {};
@@ -2298,15 +2830,18 @@ function allowConfigDirWrites(dir) {
   }
   if (!j || typeof j !== 'object' || Array.isArray(j)) return;
   const p = dir.split(path.sep).join('/').replace(/\/+$/, '').replace(/^\/+/, '');
-  const rules = ['plans/**', 'projects/*/memory/**'].flatMap((s) => ['Write', 'Edit'].map((tool) => `${tool}(//${p}/${s})`));
+  const rules = ['plans/**', 'projects/*/memory/**'].map((s) => `Edit(//${p}/${s})`); // Edit rules cover every file-writing tool
   j.permissions = j.permissions && typeof j.permissions === 'object' ? j.permissions : {};
   const allow = Array.isArray(j.permissions.allow) ? j.permissions.allow : [];
   const add = rules.filter((r) => !allow.includes(r));
-  if (!add.length) return;
-  j.permissions.allow = [...allow, ...add];
+  const all = [...allow, ...add];
+  const keep = all.filter((r) => !uselessRule(r, all));
+  if (!add.length && keep.length === allow.length) return;
+  j.permissions.allow = keep;
   try {
     fs.writeFileSync(f, JSON.stringify(j, null, 2) + '\n'); // writes through a link, keeping it
-    log.info(`Allowed plan/memory writes in ${f}: ${add.join(', ')}`);
+    if (add.length) log.info(`Allowed plan/memory writes in ${f}: ${add.join(', ')}`);
+    if (keep.length < all.length) log.info(`Removed ${all.length - keep.length} rule(s) without effect from ${f}`);
   } catch (e) {
     log.warn(`Cannot write ${f}: ${e.message}`);
   }
@@ -2358,12 +2893,22 @@ async function checkSharedHealth() {
 
 // ───────────────────────── activation ─────────────────────────
 
+// A notification with a button that opens the log (VS Code already shows the extension's name under it).
+async function withLogs(show, message) {
+  const logs = t('Show logs');
+  if ((await show(message, logs)) === logs) log.show();
+}
+function showError(e) {
+  log.error(e?.stack || e);
+  withLogs(vscode.window.showErrorMessage, t('Something went wrong: {0}', e?.message || e));
+}
+
 function reg(id, fn) {
   return vscode.commands.registerCommand(id, async (...args) => {
     try {
       await fn(...args);
     } catch (e) {
-      vscode.window.showErrorMessage(`Switchboard for Claude Code: ${e.message || e}`);
+      showError(e);
     }
   });
 }
@@ -2427,6 +2972,8 @@ async function activate(context) {
   try { syncFolderTrust(); } catch (e) { log.warn(`Folder trust sync failed: ${e.message}`); }
   // First, synchronously: set the environment before the Claude Code extension starts the CLI.
   const drainedStart = avoidDrainedAtStartup();
+  startTools();
+  registerTools();
   applyEnv(selectedAccount());
 
   context.globalState.setKeysForSync([K_META, K_REPO_DEFAULTS]);
@@ -2434,9 +2981,16 @@ async function activate(context) {
   statusItem.name = 'Switchboard for Claude Code';
   statusItem.command = 'claudeAccounts.switch';
 
+  planItem = vscode.window.createStatusBarItem('claudeAccounts.plan', vscode.StatusBarAlignment.Left, 98);
+  planItem.name = 'Claude: planned switch';
+  planItem.command = 'claudeAccounts.cancelPlan';
+  updatePlanItem();
+
   let lastFocusRefresh = 0;
   context.subscriptions.push(
     statusItem,
+    planItem,
+    reg('claudeAccounts.cancelPlan', cmdCancelPlan),
     reg('claudeAccounts.switch', cmdSwitch),
     reg('claudeAccounts.clickAccount', cmdClickAccount),
     reg('claudeAccounts.refreshLimits', () => refreshLimits({ force: true })),
@@ -2452,12 +3006,13 @@ async function activate(context) {
     reg('claudeAccounts.testScreenSaver', cmdTestScreenSaver),
     reg('claudeAccounts.showArtifacts', cmdShowArtifacts),
     reg('claudeAccounts.showLogs', () => log.show()),
-    { dispose: () => { stopPreview(); } },
+    { dispose: () => { stopPreview(); stopTools(); } },
     reg('claudeAccounts.toggleHistorySharing', cmdToggleHistory),
     reg('claudeAccounts.importExisting', () => cmdImport()),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('claudeCode.environmentVariables') || e.affectsConfiguration('claudeAccounts')) updateStatus();
       if (e.affectsConfiguration('claudeAccounts.planLimits')) { renderAccountItems(); refreshLimits({ force: true }); }
+      if (e.affectsConfiguration('claudeAccounts.claudeTools')) onToolsSetting().catch(showError);
       if (e.affectsConfiguration('claudeAccounts.shareHistory')) onShareHistoryChanged();
       if (e.affectsConfiguration('claudeAccounts.gravatar')) refreshAllIdentities().catch(() => null);
       if (e.affectsConfiguration('claudeAccounts.artifactPreview') || e.affectsConfiguration('claudeAccounts.artifactPreviewPort')) {
@@ -2485,7 +3040,7 @@ async function activate(context) {
   try { await migrate(); } catch { /* keep going */ }
   if (drainedStart) {
     log.info(`Startup: ${drainedStart.from.name} has its usage limit used up; started on ${drainedStart.to.name} instead`);
-    vscode.window.setStatusBarMessage(t('"{0}" hit its usage limit; started on "{1}".', drainedStart.from.name, drainedStart.to.name), 15e3);
+    vscode.window.setStatusBarMessage(t('$(info) {0} is used up, started on {1}', drainedStart.from.name, drainedStart.to.name), 15e3);
   }
   updateStatus();
   currentRepo = await detectRepo();
@@ -2497,13 +3052,13 @@ async function activate(context) {
     logDiagnostics(claudeWasActive);
   } catch (e) {
     log.error('Startup:', e);
-    vscode.window.showErrorMessage(`Switchboard for Claude Code: ${e.message || e}`);
+    showError(e);
   }
   const usageTimer = setTimeout(() => refreshCurrentUsage(), 3000);
   refreshLimits();
   watchCredentials();
   startPreview().catch(() => null);
-  const limitsTimer = setInterval(() => { watchCredentials(); refreshLimits(); checkResetReminderDue(); }, 60e3); // also picks up new accounts
+  const limitsTimer = setInterval(() => { watchCredentials(); refreshLimits(); checkResetReminderDue(); runPlannedSwitch(); checkLogins().catch(() => null); }, 60e3); // also picks up new accounts
   const countdownTimer = setInterval(renderAccountItems, 30e3); // keeps reset countdowns current, no requests
   const awakeTimer = setInterval(updateAwake, 20e3);
   context.subscriptions.push({ dispose: () => { clearInterval(awakeTimer); if (awakeProc) awakeProc.kill(); } });
@@ -2518,22 +3073,40 @@ let startupPrompts = Promise.resolve();
 // history, a new one otherwise) and to the clipboard. Pasted images can't be carried over.
 async function restorePendingPrompt(context) {
   await context.globalState.update(K_PENDING_PROMPT, undefined); // left by versions before 2.5.18
+  const s = context.workspaceState.get(K_SWITCHED);
+  if (s) {
+    await context.workspaceState.update(K_SWITCHED, undefined);
+    const cur = selectedAccount();
+    const d = limitsCache.get(cur.id)?.data || readSharedLimits()[configDirOf(cur)]?.entry?.data;
+    if (s.to === cur.id && Date.now() - s.at < 5 * 60e3) {
+      vscode.window.setStatusBarMessage(`$(check) ${notices.switched(cur.name, d ? project(d) : null, s.compacted)}`, 15e3);
+    }
+  }
   const p = context.workspaceState.get(K_PENDING_PROMPT);
   if (!p) return;
   await context.workspaceState.update(K_PENDING_PROMPT, undefined);
   if (Date.now() - p.at > 10 * 60e3 || !p.text?.trim()) return;
   // Automatic switch after a limit, same conversation available: carry on in it without waiting.
-  if (p.limit && p.sessionId && cfg('shareHistory') && cfg('experimental.autoContinue') && process.platform === 'win32') {
+  if ((p.limit || p.note) && p.sessionId && cfg('shareHistory') && cfg('experimental.autoContinue') && process.platform === 'win32') {
     const name = selectedAccount().name;
     // Right after the switch the user is likely still around: a "continue" typed an hour later into
     // whatever they are doing then would be a surprise, so only wait a short while.
-    const run = startAutoContinue(p.sessionId, { forMs: SWITCH_CONTINUE_FOR_MS }, () =>
-      vscode.window.setStatusBarMessage(t('Switched from "{0}" after its usage limit. Sent "continue" to Claude Code on "{1}" (experimental).', p.from, name), 15e3));
-    const go = t('Continue');
+    const keepDraft = async () => {
+      if (!p.draft) return;
+      await vscode.env.clipboard.writeText(p.draft);
+      vscode.window.setStatusBarMessage(t('$(clippy) The text you had typed is in the clipboard.'), 15e3);
+    };
+    const run = startAutoContinue(p.sessionId, { forMs: SWITCH_CONTINUE_FOR_MS, text: p.text }, () => {
+      vscode.window.setStatusBarMessage(t('$(play) {0}: conversation continued', name), 15e3);
+      keepDraft();
+    });
+    const go = t('Continue now');
     const pick = await vscode.window.showInformationMessage(
-      t('Switched from "{0}" after its usage limit. "continue" will be sent on "{1}" once keyboard and mouse are idle for {2}.', p.from, name, idleText(autoContinueIdleMs())), go, t('Cancel'));
+      p.note ? t('Claude moved from {0} to {1}. It continues once you are idle for {2}.', p.from, name, idleText(autoContinueIdleMs()))
+        : t('{0} is used up, now on {1}. The conversation continues once you are idle for {2}.', p.from, name, idleText(autoContinueIdleMs())),
+      go, t('Don\'t continue'));
     if (run.sent || (!run.pending && autoContinueRun !== run)) return; // already sent, given up or replaced
-    if (pick === go) return continueClicked(run, p.sessionId);
+    if (pick === go) { await continueClicked(run, p.sessionId, p.text); return keepDraft(); }
     stopAutoContinue();
     return;
   }
@@ -2565,7 +3138,7 @@ async function runStartupPrompts(context) {
     await checkOverridingSetting();
     await checkSharedHealth();
   } catch (e) {
-    vscode.window.showErrorMessage(`Switchboard for Claude Code: ${e.message || e}`);
+    showError(e);
   }
 }
 
@@ -2577,6 +3150,6 @@ module.exports = {
   _internals: {
     normalizeRemote, slugify, initials, linkSharedItems, unlinkSharedItems, linkHistory, unlinkItems,
     isLinkedTo, removeAccountDir, brokenShares, findUnregisteredDirs, resolveDefault, desiredEnv,
-    startupDone: () => startupPrompts,
+    startupDone: () => startupPrompts, fireResetReminder, checkLogins,
   },
 };

@@ -2,7 +2,7 @@
 	"name": "switchboard-for-claude-code",
 	"displayName": "Switchboard for Claude Code",
 	"description": "Switch Claude Code accounts per window or repository and see every account's plan limits in the status bar. Not affiliated with Anthropic.",
-	"version": "2.5.24",
+	"version": "2.6.0",
 	"publisher": "wheatlay",
 	"author": {
 		"name": "Wheatlay"
@@ -169,6 +169,21 @@
 						"default": true,
 						"markdownDescription": "%cfg.applyToTerminal%",
 						"order": 2
+					},
+					"claudeAccounts.compactBeforeSwitch": {
+						"scope": "application",
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "%cfg.compactBeforeSwitch%",
+						"order": 3
+					},
+					"claudeAccounts.compactBeforeSwitchMinContext": {
+						"scope": "application",
+						"type": "integer",
+						"default": 100000,
+						"minimum": 0,
+						"markdownDescription": "%cfg.compactBeforeSwitchMinContext%",
+						"order": 4
 					}
 				}
 			},
@@ -221,6 +236,13 @@
 						"default": false,
 						"markdownDescription": "%cfg.shareHistory%",
 						"order": 0
+					},
+					"claudeAccounts.continueAcrossAccounts": {
+						"scope": "application",
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "%cfg.continueAcrossAccounts%",
+						"order": 0.5
 					},
 					"claudeAccounts.historyItems": {
 						"scope": "application",
@@ -283,6 +305,49 @@
 						"default": false,
 						"markdownDescription": "%cfg.autoSwitchOnLimit%",
 						"order": 2
+					},
+					"claudeAccounts.warnAtPercent": {
+						"scope": "application",
+						"type": "integer",
+						"default": 90,
+						"minimum": 0,
+						"maximum": 99,
+						"markdownDescription": "%cfg.warnAtPercent%",
+						"order": 3
+					}
+				}
+			},
+			{
+				"id": "claudeAccounts.claudeToolsSection",
+				"title": "%cfg.section.claudeTools%",
+				"order": 3.5,
+				"properties": {
+					"claudeAccounts.claudeTools": {
+						"scope": "application",
+						"type": "string",
+						"enum": [
+							"off",
+							"ask",
+							"auto"
+						],
+						"enumDescriptions": [
+							"%cfg.claudeTools.off%",
+							"%cfg.claudeTools.ask%",
+							"%cfg.claudeTools.auto%"
+						],
+						"default": "off",
+						"markdownDescription": "%cfg.claudeTools%",
+						"order": 0
+					},
+					"claudeAccounts.claudeToolsAccounts": {
+						"scope": "application",
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"default": [],
+						"markdownDescription": "%cfg.claudeToolsAccounts%",
+						"order": 1
 					}
 				}
 			},
