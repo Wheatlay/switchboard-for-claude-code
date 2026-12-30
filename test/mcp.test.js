@@ -6,7 +6,9 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { startMcpServer, registerIn, registerHook, serverEntry, plain, forNotice } = require('../lib/mcp');
-const { addSample, fullAt } = require('../lib/limits');
+const { addSample, pace, fullAt, urgent } = require('../lib/limits');
+const { AgentTracker, memoryLow } = require('../lib/agents');
+const { forClaude, burnLine } = require('../lib/notices');
 
 const ENTRY = serverEntry('C:/Code.exe', 'C:/x/mcp-proxy.js');
 
@@ -121,6 +123,69 @@ test('pace: when the 5-hour limit runs out', () => {
   assert.strictEqual(fullAt(s, at(20, 60, 50 * min)), null); // another window
   assert.strictEqual(fullAt([at(0, 40, 30 * min)], at(20, 60, 30 * min)), null); // resets first
   assert.strictEqual(fullAt([at(0, 59)], at(20, 60)), null); // hardly moves
-  assert.strictEqual(fullAt([at(15, 40)], at(20, 60)), null); // too short
+  assert.strictEqual(fullAt([at(16, 40)], at(20, 60)), null); // too short
+  assert.strictEqual(pace([at(0, 59)], at(40, 60)).known, true); // slow, but known
+  assert.strictEqual(pace([at(16, 40)], at(20, 60)).known, false);
   assert.strictEqual(addSample(s, at(75, 70)).length, 2); // older than an hour: dropped
+});
+
+test('pace: many agents started a moment ago count at once, and the limit that runs out first wins', () => {
+  const min = 60e3, r5 = 200 * min, r7 = 5000 * min;
+  const at = (m, u5, u7) => ({ at: m * min, u5, r5, u7, r7 });
+  const quiet = [0, 10, 20, 30, 40].map((m) => at(m, 30, 90));
+  const now = at(50, 60, 90); // 3% a minute for 10 minutes, after a quiet 40
+  assert.ok(Math.abs(fullAt(quiet, now) / min - (50 + 40 / 3)) < 0.01);
+  const w = urgent(quiet, now, 50 * min);
+  assert.deepStrictEqual(w.map((x) => [x.label, x.level]), [['5-hour limit', 1]]); // weekly at 90% stands still
+  assert.strictEqual(urgent(quiet, at(50, 75, 90), 50 * min)[0].level, 2);
+  assert.strictEqual(fullAt([at(0, 5, 40)], at(20, 5, 60), 7), 60 * min); // weekly
+  assert.deepStrictEqual(urgent([], at(0, 86, 96), 0).map((x) => [x.label, x.level]), [['weekly limit', 2], ['5-hour limit', 1]]); // unknown: percent
+  assert.deepStrictEqual(urgent([], at(195, 99, 10), 195 * min), []); // resets in 5 minutes
+});
+
+test('agents: working until their report, an error or ten silent minutes', () => {
+  const T0 = 1e12, a = new AgentTracker();
+  const line = (id, type, message, more) => ({ isSidechain: true, sessionId: 's', agentId: id, type, timestamp: new Date(T0).toISOString(), message, ...more });
+  const tool = (name) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', name }] });
+  const result = { content: [{ type: 'tool_result' }] };
+  for (const id of ['x', 'y', 'z', 'w']) a.note(line(id, 'user', { content: 'go' }));
+  a.note({ ...line('main', 'user', {}), isSidechain: false });
+  assert.strictEqual(a.running(T0), 4);
+  a.note(line('x', 'assistant', { stop_reason: 'end_turn' }));
+  a.note(line('z', 'assistant', {}, { isApiErrorMessage: true }));
+  a.note(line('w', 'assistant', tool('SubagentHandback'))); a.note(line('w', 'user', result)); // the log goes on after the report
+  a.note(line('y', 'assistant', tool('Bash'))); a.note(line('y', 'user', result));
+  assert.strictEqual(a.running(T0), 1);
+  a.note(line('w', 'user', { content: [{ type: 'text', text: 'one more thing' }] }));
+  assert.strictEqual(a.running(T0), 2);
+  assert.strictEqual(a.running(T0 + 11 * 60e3), 0);
+});
+
+test('agents: status with name, tokens counted once per answer, share, size and silence', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-agents-')), T0 = 1e12, a = new AgentTracker();
+  fs.writeFileSync(path.join(dir, 'agent-x.meta.json'), JSON.stringify({ description: 'mould3: channel' }));
+  const say = (id, m, mid, read) => a.note({ isSidechain: id !== 'main', agentId: id, sessionId: 's', type: 'assistant', timestamp: new Date(T0 + m * 60e3).toISOString(),
+    message: { id: mid, model: 'claude-sonnet-5-6', stop_reason: 'tool_use', content: [], usage: { cache_read_input_tokens: read } } }, path.join(dir, `agent-${id}.jsonl`));
+  say('x', 0, 'm1', 100e3); say('x', 0, 'm1', 100e3); say('x', 9, 'm2', 200e3); say('main', 9, 'm4', 100e3);
+  assert.strictEqual(a.digest('s', T0 + 9 * 60e3), ''); // one agent: nothing to lead
+  say('y', 4, 'm3', 100e3);
+  for (let i = 0; i < 4; i++) a.note({ isSidechain: true, agentId: 'y', sessionId: 's', type: 'user', timestamp: new Date(T0 + 4 * 60e3).toISOString(), message: { content: [{ type: 'tool_result', is_error: true }] } });
+  assert.strictEqual(a.digest('other', T0 + 9 * 60e3), '');
+  assert.strictEqual(a.digest('s', T0 + 9 * 60e3), ['2 agent(s) working:',
+    '- mould3: channel (sonnet-5-6): 9 min, 60% of the use, context 200k: large',
+    '- y (sonnet-5-6): 5 min, 20% of the use, last 4 tool calls failed, silent for 5 min'].join('\n'));
+  assert.match(a.digest('s', T0 + 16 * 60e3), /Ended since the last update: y \(no sign of life, 12 min\)/);
+  assert.strictEqual(memoryLow(4e9, 32e9), '');
+  assert.match(memoryLow(2 ** 30, 32 * 2 ** 30), /1\.0 of 32 GB free/);
+  assert.strictEqual(a.digest('s', T0 + 16 * 60e3), ''); // told once
+});
+
+test('notice for Claude: time left, reset, agents and where to go', () => {
+  const now = new Date(2026, 11, 30, 16, 45).getTime(), min = 60e3, other = { name: 'Work', pct: 15 };
+  const w = (reset) => ({ label: '5-hour limit', pct: 62, at: now + 9 * min, reset: now + reset * min, level: 2 });
+  assert.strictEqual(forClaude('trail 4', w(75), other, 8, now), 'trail 4: 62% of the 5-hour limit used, runs out in about 9 min at the current pace, resets at 18:00 (in 1 h 15 min). Little time: have your 8 running agent(s) commit or save what they have and stop, save your own progress. If much work remains, then call switch_account: Work has the most left (15% used).');
+  const soon = forClaude('trail 4', w(15), other, 8, now);
+  assert.match(soon, /resets at 17:00 \(in 15 min\)\. The reset is close: stay on this account/);
+  assert.doesNotMatch(soon, /switch_account/);
+  assert.strictEqual(burnLine('trail 4', { u5: 62, r5: now + 15 * min, u7: 40, r7: now + 3 * 1440 * min }, { rise: 42, minutes: 9 }, now + 9 * min, null, now), 'trail 4: 5-hour limit 62% (+42% in 9 min), about 9 min left at this pace, resets at 17:00 (in 15 min); weekly limit 40%, resets at 02.01.2027, 16:45 (in 3 d).');
 });

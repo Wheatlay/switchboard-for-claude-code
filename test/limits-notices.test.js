@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const n = require('../lib/notices');
-const { parseBoundary, failureText, compactEnv } = require('../lib/compact');
+const { parseBoundary, failureText, compactEnv, cacheExpired } = require('../lib/compact');
 
 const now = new Date(2026, 11, 29, 15, 0).getTime();
 const today = new Date(2026, 11, 29, 16, 10).getTime();
@@ -38,6 +38,13 @@ test('compact: reads the boundary from the CLI output, or why there is none', ()
   assert.deepStrictEqual(parseBoundary(`warning text\n{"type":"system","subtype":"init"}\n${line}\n`), { pre: 41246, post: 5043 });
   assert.strictEqual(parseBoundary('{"type":"result","result":"no compact_boundary here"}'), null);
   assert.strictEqual(failureText('x\n{"type":"result","is_error":true,"result":"Not enough messages"}\n'), 'Not enough messages');
+});
+
+test('compact: a conversation left for longer than its cache lives counts as expired', () => {
+  const hour = 60 * 60e3;
+  assert.strictEqual(cacheExpired({ lastAt: 0, ttlMs: hour }, 24 * hour), true);
+  assert.strictEqual(cacheExpired({ lastAt: 0, ttlMs: hour }, hour / 2), false);
+  assert.strictEqual(cacheExpired({ lastAt: 0, ttlMs: 5 * 60e3 }, hour / 2), true);
 });
 
 test('compact: the CLI gets the account, not the state of a running session', () => {

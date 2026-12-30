@@ -12,11 +12,13 @@ const { encodeProjectDir, isRateLimitEntry, formatTokens, totalTokens, TailReade
 const { updateHistory, sumDays, firstDay, daysAgo } = require('./lib/history');
 const { ArtifactScanner, readRegistry, addToRegistry } = require('./lib/artifacts');
 const { createPreviewServer } = require('./lib/preview');
-const { fetchLimits, limitsText, limitsTable, fmtClock, project, addSample, fullAt, LoggedOut, TokenExpired } = require('./lib/limits');
+const { fetchLimits, limitsText, limitsTable, fmtClock, project, addSample, pace, burn, fullAt, urgent, LoggedOut, TokenExpired } = require('./lib/limits');
 
-const { compactSession } = require('./lib/compact');
+const { compactSession, cacheExpired } = require('./lib/compact');
+const { writeAtomic, removeLink, moveFs, mergeInto } = require('./lib/files');
 const notices = require('./lib/notices');
 const mcp = require('./lib/mcp');
+const { AgentTracker, memoryLow } = require('./lib/agents');
 
 const t = (message, ...args) => vscode.l10n.t(message, ...args);
 
@@ -237,7 +239,7 @@ async function doSelectAccount(account, reason, { reload = true, resume = '', no
         limit: !!resume, note: !!note, draft: note ? draft : '',
       });
     }
-    const compacted = reload ? await compactBeforeSwitch(prev, account, resume) : null;
+    const compacted = reload ? await compactBeforeSwitch(prev, account, resume, !!note) : null;
     await store().update(K_PREVIOUS, prev.id);
     if (reload) await ctx.workspaceState.update(K_SWITCHED, { to: account.id, at: Date.now(), compacted });
     // The 10-minute life of the text starts at the reload, not before a long compact.
@@ -263,7 +265,8 @@ const K_SWITCHED = 'switched';
 const NEARLY_FULL = 98; // % used: too little left to compact on that account
 
 // Why the conversation of this window is not compacted before a switch; '' when it is.
-function noCompactReason(resume = '') {
+// `goesOn`: the conversation continues by itself after the switch, with Claude's own note.
+function noCompactReason(resume = '', goesOn = false) {
   if (!cfg('compactBeforeSwitch')) return 'turned off';
   if (!cfg('shareHistory')) return 'history is not shared, so the conversation stays behind';
   // Without a reload Claude Code keeps working on the long version it has in memory.
@@ -272,14 +275,16 @@ function noCompactReason(resume = '') {
   if (!id || keepWarm.sessionId !== id) return 'no conversation used in this window since it started';
   if (keepWarm.context < compactMinContext()) return `the conversation is short (${keepWarm.context} tokens)`;
   if (!resume && !keepWarm.endTurn) return 'Claude is not done with its turn';
+  // Compacting would read all of it at full price, for a conversation the user may not go on with.
+  if (!resume && !goesOn && cacheExpired(keepWarm)) return `its prompt cache has expired (last used ${Math.round((Date.now() - keepWarm.lastAt) / 60e3)} min ago)`;
   return '';
 }
 const compactMinContext = () => Math.max(0, Number(cfg('compactBeforeSwitchMinContext') ?? 100000) || 0);
 
 // A shorter conversation makes the first answer on the new account cheap: that account has nothing cached.
 // Done by the account being left, or by the new one when the old one has no limit left for it.
-async function compactBeforeSwitch(from, to, resume) {
-  const why = noCompactReason(resume);
+async function compactBeforeSwitch(from, to, resume, goesOn) {
+  const why = noCompactReason(resume, goesOn);
   if (why) { log.info(`Compact before the switch: skipped, ${why}`); return null; }
   const full = (a) => {
     const d = limitsCache.get(a.id)?.data;
@@ -345,14 +350,6 @@ const historyItems = () => (cfg('shareHistory') ? cfg('historyItems') || [] : []
 // Config items for shared-profile mode (history is handled separately).
 const configItems = () => (cfg('sharedItems') || []).filter((i) => !(cfg('historyItems') || []).includes(i) && !NEVER_LINK.includes(i));
 
-function removeLink(p) {
-  try {
-    fs.unlinkSync(p);
-  } catch {
-    fs.rmdirSync(p); // Windows junctions; removes only the link, never the target
-  }
-}
-
 function isLinkedTo(d, s) {
   try {
     const st = fs.lstatSync(d);
@@ -368,48 +365,7 @@ function isLinkedTo(d, s) {
   return false;
 }
 
-function moveFs(from, to) {
-  try {
-    fs.renameSync(from, to);
-  } catch (e) {
-    if (e.code !== 'EXDEV') throw e;
-    fs.cpSync(from, to, { recursive: true });
-    fs.rmSync(from, { recursive: true, force: true });
-  }
-}
-
-// Moves the account's content (from) into ~/.claude (to), merging without overwriting.
-function mergeInto(from, to, tag, out) {
-  const st = fs.lstatSync(from);
-  if (st.isSymbolicLink()) { removeLink(from); return; }
-  if (st.isDirectory()) {
-    if (!fs.existsSync(to)) { fs.mkdirSync(path.dirname(to), { recursive: true }); moveFs(from, to); out.merged++; return; }
-    for (const e of fs.readdirSync(from)) mergeInto(path.join(from, e), path.join(to, e), tag, out);
-    fs.rmSync(from, { recursive: true, force: true });
-    return;
-  }
-  if (!fs.existsSync(to)) { fs.mkdirSync(path.dirname(to), { recursive: true }); moveFs(from, to); out.merged++; return; }
-  const extra = fs.readFileSync(from);
-  const existing = fs.readFileSync(to);
-  if (extra.equals(existing)) { fs.unlinkSync(from); return; }
-  if (to.endsWith('.jsonl')) {
-    // Line logs (sessions, prompt history): append what is missing.
-    const have = new Set(existing.toString('utf8').split('\n'));
-    const add = extra.toString('utf8').split('\n').filter((l) => l && !have.has(l));
-    if (add.length) {
-      const sep = existing.length && existing[existing.length - 1] !== 0x0a ? '\n' : '';
-      fs.appendFileSync(to, sep + add.join('\n') + '\n');
-    }
-    fs.unlinkSync(from);
-    out.merged++;
-    return;
-  }
-  const conflict = `${to}.conflict-${tag}`;
-  moveFs(from, conflict);
-  out.conflicts.push(path.basename(conflict));
-}
-
-function linkItems(dir, items, { replaceLocal = false, merge = false, tag = 'account' } = {}) {
+function linkItems(dir, items, { replaceLocal = false, mergeDirs = false, merge = false, tag = 'account' } = {}) {
   const src = homeClaudeDir();
   const out = { linked: [], copied: [], skipped: [], backedUp: [], merged: 0, conflicts: [] };
   for (const item of items) {
@@ -430,7 +386,7 @@ function linkItems(dir, items, { replaceLocal = false, merge = false, tag = 'acc
     }
 
     if (st) {
-      if (merge) mergeInto(d, s, tag, out);
+      if (merge || (mergeDirs && item !== 'plugins' && st.isDirectory())) mergeInto(d, s, tag, out);
       else if (replaceLocal) { const bak = `${d}.bak-${timestamp()}`; fs.renameSync(d, bak); out.backedUp.push(path.basename(bak)); }
       else { out.skipped.push(t('{0} (this account already has its own version)', item)); continue; }
     }
@@ -469,7 +425,7 @@ function syncMcpServers(dir) {
     if (!added.length) return [];
     for (const k of added) servers[k] = from[k];
     to.mcpServers = servers;
-    fs.writeFileSync(dst, JSON.stringify(to, null, 2), 'utf8');
+    writeAtomic(dst, JSON.stringify(to, null, 2));
     log.info(`MCP servers copied to ${dir}: ${added.join(', ')}`);
     return added;
   } catch (e) {
@@ -510,7 +466,7 @@ function syncFolderTrust() {
       const fresh = JSON.parse(fs.readFileSync(f, 'utf8'));
       fresh.projects = fresh.projects || {};
       for (const k of added) fresh.projects[k] = { ...(fresh.projects[k] || {}), hasTrustDialogAccepted: true };
-      fs.writeFileSync(f, JSON.stringify(fresh, null, 2), 'utf8');
+      writeAtomic(f, JSON.stringify(fresh, null, 2));
       log.info(`Folder trust copied to ${f}: ${added.length} folder(s)`);
     } catch (e) { log.warn(`Folder trust not synced to ${f}: ${e.message}`); }
   }
@@ -918,7 +874,7 @@ async function startLimitWatcher(context) {
         if ((Date.parse(o.timestamp) || Date.now()) > watchingSince) promptedHere.add(o.sessionId);
         keepWarm.pings = 0; // the user is back
       }
-      noteCacheActivity(o);
+      noteCacheActivity(o, uri.fsPath);
     }
     if (entries.length) { scheduleKeepWarm(); runPlannedSwitch(); }
     // Only entries written since this window runs on this account: with shared history the session
@@ -1272,7 +1228,10 @@ const KEEP_WARM_MARK = '[keep-alive]';
 const keepWarmMinContext = () => Math.max(0, Number(cfg('experimental.keepCacheWarmMinContext') ?? 100000) || 0);
 const keepWarm = { pings: 0, sessionId: '', lastAt: 0, ttlMs: 60 * 60e3, context: 0, endTurn: false, timer: null, pendingSince: 0 };
 
-function noteCacheActivity(o) {
+const agents = new AgentTracker(); // subagents of this folder's conversations
+
+function noteCacheActivity(o, file) {
+  agents.note(o, file);
   // Subagents have contexts and turns of their own; error entries carry zeros.
   if (o?.isSidechain || o?.isApiErrorMessage) return;
   if (o?.subtype === 'compact_boundary') {
@@ -1493,6 +1452,7 @@ const K_NEAR_LIMIT = 'nearLimitShown';
 async function checkNearLimit() {
   const from = Number(cfg('warnAtPercent') ?? 90);
   if (!cfg('suggestSwitchOnLimit') || !from || switching) return;
+  if (toolsMode() === 'auto') return; // Claude is told about the limit and switches by itself
   // Only in a window where Claude Code was used in the last half hour and is not in the middle of a turn.
   if (Date.now() - keepWarm.lastAt > 30 * 60e3 || !keepWarm.endTurn) return;
   const cur = selectedAccount();
@@ -1552,6 +1512,14 @@ async function onLimitReached(account, interrupted) {
   const usage = (a) => { const d = limitsCache.get(a.id)?.data; return d ? project(d) : null; };
   const target = cfg('autoSwitchOnLimit') && autoSwitchTarget(others);
   if (target) {
+    // Back in a few minutes: the reset reminder continues the conversation here, cheaper than a switch.
+    const back = usableAgainAt(usage(account) || {});
+    if (interrupted && notices.resetSoon(back) && cfg('remindOnLimitReset') && cfg('experimental.autoContinue') && process.platform === 'win32') {
+      log.info(`Limit of ${account.name} used up, but it resets in ${notices.fmtLeft(back)}: waiting instead of switching to ${target.name}`);
+      vscode.window.showInformationMessage(t('{0} is used up until {1}. The conversation continues then.', account.name, notices.fmtWhen(back)), notices.switchButton(target.name, usage(target)))
+        .then((b) => b && selectAccount(target, t('usage limit reached'), { resume: interrupted }));
+      return;
+    }
     return selectAccount(target, t('usage limit reached, switched automatically'), { resume: interrupted });
   }
   // Every other account is used up too (an account without numbers would have been a target):
@@ -1638,18 +1606,35 @@ async function onToolsSetting() {
   if (toolsMode() === 'off') stopTools(); else startTools();
   registerTools();
   applyEnv(selectedAccount());
-  if (toolsMode() === 'off') return;
+  if (toolsMode() === 'off' || settingFullAuto) return;
   const reload = t('Reload window');
   if (await vscode.window.showInformationMessage(t('Claude can use the account tools after a reload. Reload your other VS Code windows too.'), reload) === reload) {
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
   }
 }
 
+// For accounts_status: the agents of the last hour.
+function agentsStatus() {
+  const list = agents.list();
+  if (!list.length) return {};
+  for (const a of list) if (a.state !== 'working') agents.agents.get(a.id).told = true;
+  lastDigest.clear(); // just seen: the next update comes a full interval later
+  digestPause = Date.now();
+  return { subagents: list.slice(0, 20).map((a) => ({
+    name: a.name, model: a.model, state: a.state, minutes: a.minutes, steps: a.steps, tokens: formatTokens(a.tokens), context: formatTokens(a.context),
+    ...(a.state === 'working' ? { share_of_recent_use_percent: a.share, last_sign_of_life_seconds_ago: Math.round(a.silent / 1e3), ...(a.failing ? { failed_tool_calls_in_a_row: a.failing } : {}), ...(a.unsaved ? { uncommitted_files: a.unsaved.files, minutes_since_commit: Math.round(a.unsaved.ms / 60e3) } : {}) } : {}),
+  })) };
+}
+
 async function toolStatus() {
   await refreshLimits();
   const cur = selectedAccount();
   const now = Date.now();
-  const win = (pct, reset) => ({ used_percent: pct, ...(reset ? { resets_at: notices.fmtWhen(reset), resets_in: notices.fmtLeft(reset) } : {}) });
+  const win = (a, u, k) => {
+    const pct = u['u' + k], reset = u['r' + k], p = pace(samples.get(a.id), u, k);
+    const b = a.id === cur.id && burn(samples.get(a.id), u, k);
+    return { used_percent: pct, ...(b ? { rise: `+${b.rise}% in ${b.minutes} min` } : {}), ...(p.at > now ? { used_up_at_this_pace_in: notices.fmtLeft(p.at) } : p.known && !p.at && pct < 100 ? { lasts_until_reset_at_this_pace: true } : {}), ...(reset ? { resets_at: notices.fmtWhen(reset), resets_in: notices.fmtLeft(reset) } : {}) };
+  };
   const allowed = new Set(toolAccounts().map((a) => a.id));
   const accounts = allAccounts().filter((a) => a.id === cur.id || allowed.has(a.id)).map((a) => {
     const e = limitsCache.get(a.id) || {};
@@ -1659,7 +1644,7 @@ async function toolStatus() {
     if (!e.data) return { ...out, limits: 'unknown' };
     const u = project(e.data);
     return {
-      ...out, five_hour: { ...win(u.u5, u.r5), ...(paceFullAt(a) ? { used_up_at_this_pace_in: notices.fmtLeft(paceFullAt(a)) } : {}) }, week: win(u.u7, u.r7),
+      ...out, five_hour: win(a, u, 5), week: win(a, u, 7),
       checked_minutes_ago: Math.round((now - e.data.at) / 60e3), ...(e.stale || e.error ? { may_be_outdated: true } : {}),
     };
   });
@@ -1668,6 +1653,7 @@ async function toolStatus() {
     accounts, most_left_elsewhere: best?.name || null,
     switching: toolsMode() === 'auto' ? 'allowed without asking the user' : 'the user is asked first',
     ...(keepWarm.context ? { conversation_tokens: keepWarm.context } : {}),
+    ...agentsStatus(),
     ...(plannedSwitch ? { switch_planned_to: plannedSwitch.account.name } : {}),
   };
 }
@@ -1678,30 +1664,47 @@ const roomiest = () => {
 };
 const usedBy = (a) => { const d = limitsCache.get(a.id)?.data; return d ? project(d) : null; };
 
+// The limits of the current account that need attention, by fresh numbers only.
+function urgentNow() {
+  const cur = selectedAccount();
+  const e = limitsCache.get(cur.id);
+  return e?.data && !e.stale ? urgent(samples.get(cur.id), project(e.data)) : [];
+}
+const limitEnds = () => {
+  const u = usedBy(selectedAccount());
+  return !!u && (Math.max(u.u5, u.u7) >= NEARLY_FULL || urgentNow().some((w) => w.at && w.at - Date.now() < 5 * 60e3));
+};
+
 // Runs after every tool call of Claude (a hook), so it only looks at numbers already read. Speaks up
-// once at 85% and once at 95% per conversation and limit window; {} means nothing to say.
-const NOTICE_LEVELS = [85, 95];
-const noticed = new Map(); // conversation -> { key, level }
+// once per level, conversation and limit window; {} means nothing to say.
+const noticed = new Map(); // conversation and limit window -> level
+// While Claude leads several agents it gets a short status of them with a tool call, at most this often.
+const DIGEST_EVERY = 5 * 60e3;
+const lastDigest = new Map(); // conversation -> time
+let digestPause = 0;
+function agentsDigest(session) {
+  if (Date.now() - Math.max(lastDigest.get(session) || 0, digestPause) < DIGEST_EVERY) return '';
+  const text = agents.digest(session);
+  if (!text) return '';
+  lastDigest.set(session, Date.now());
+  const cur = selectedAccount(), u = usedBy(cur);
+  return (u ? notices.burnLine(cur.name, u, burn(samples.get(cur.id), u), paceFullAt(cur, 5), paceFullAt(cur, 7)) + ' ' : '') + [text, memoryLow()].filter(Boolean).join('\n');
+}
 async function toolNotice({ session, agent }) {
   if (agent || !session || plannedSwitch) return {}; // a subagent cannot act on it
   const cur = selectedAccount();
-  const e = limitsCache.get(cur.id);
-  if (!e?.data || e.stale) return {};
-  const u = project(e.data);
-  const w = notices.tightest(u);
-  if (w.reset && w.reset - Date.now() < 10 * 60e3) return {};
-  const level = NOTICE_LEVELS.filter((n) => w.pct >= n).length;
-  const key = `${cur.id} ${w.label} ${Math.round((w.reset || 0) / 600e3)}`;
-  const seen = noticed.get(session);
-  if (!level || (seen?.key === key && seen.level >= level)) return {};
-  noticed.set(session, { key, level });
+  const keyOf = (w) => `${session} ${cur.id} ${w.label} ${Math.round((w.reset || 0) / 600e3)}`;
+  const w = urgentNow().find((x) => (noticed.get(keyOf(x)) || 0) < x.level);
+  const digest = agentsDigest(session);
+  const say = (...parts) => ({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `[Switchboard] ${parts.filter(Boolean).join('\n')}` } });
+  if (!w) return digest ? say(digest) : {};
+  noticed.set(keyOf(w), w.level);
   const best = roomiest();
   const bu = best && usedBy(best);
-  const better = bu && Math.max(bu.u5, bu.u7) <= w.pct - 20;
-  const advice = better ? `${best.name} has the most left (${Math.max(bu.u5, bu.u7)}% used). If much work remains, finish the current step and call switch_account.`
-    : 'No other account has clearly more left. Save your progress; if the work must go on, call continue_after_reset.';
-  log.info(`Told Claude about the limit: ${cur.name} at ${w.pct}% (${w.label})`);
-  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `[Switchboard] ${notices.nearLimit(cur.name, u)} ${advice}` } };
+  const pct = bu && Math.max(bu.u5, bu.u7);
+  const other = bu && (pct <= w.pct - 20 || (pct <= 80 && pct < w.pct)) ? { name: best.name, pct } : null;
+  log.info(`Told Claude about the limit: ${cur.name} at ${w.pct}% (${w.label})${w.at ? `, ${notices.fmtLeft(w.at)} left` : ''}`);
+  return say(notices.forClaude(cur.name, w, other, agents.running()), agents.unsavedText(), digest);
 }
 
 // When an account has room again: now, or after the resets of its (nearly) full windows. null = unknown.
@@ -1818,7 +1821,7 @@ function updatePlanItem() {
     planItem.text = `$(question) ${pendingAsk.short}`;
     planItem.tooltip = pendingAsk.text;
   } else if (plannedSwitch) {
-    planItem.text = `$(arrow-swap) ${t('{0} after this turn', plannedSwitch.account.name)}`;
+    planItem.text = `$(arrow-swap) ${plannedSwitch.waitsFor ? t('{0} after {1} agent(s)', plannedSwitch.account.name, plannedSwitch.waitsFor) : t('{0} after this turn', plannedSwitch.account.name)}`;
     planItem.tooltip = t('Claude switches to {0} when it finishes: {1}. Click to cancel.', plannedSwitch.account.name, plannedSwitch.reason);
   } else if (plannedCompact || compactRun) {
     planItem.text = `$(fold) ${plannedCompact ? t('compact after this turn') : t('compact once you are idle')}`;
@@ -1882,7 +1885,7 @@ async function toolSwitch({ account, reason, continue_with: next }) {
   const u = limitsCache.get(target.id)?.data && project(limitsCache.get(target.id).data);
   if (u && Math.max(u.u5, u.u7) >= 95) return { error: `${target.name} is nearly used up too (${Math.max(u.u5, u.u7)}%).` };
   const since = Date.now() - Math.max(lastToolSwitch, ctx.workspaceState.get(K_TOOL_SWITCH) || 0);
-  if (toolsMode() === 'auto' && since < TOOL_SWITCH_PAUSE && !currentExhausted()) return { error: `You switched ${Math.round(since / 60e3)} min ago. Stay on ${cur.name} for now.` };
+  if (toolsMode() === 'auto' && since < TOOL_SWITCH_PAUSE && !currentExhausted() && !urgentNow().length) return { error: `You switched ${Math.round(since / 60e3)} min ago. Stay on ${cur.name} for now.` };
 
   const plan = { account: target, reason: mcp.forNotice(reason), note: mcp.plain(`[Switchboard] You switched from ${cur.name} to ${target.name}. Your note for going on: ${next}`, 3000), at: Date.now() };
   const accept = () => {
@@ -1926,6 +1929,17 @@ function runPlannedSwitch() {
   if (Date.now() - p.at > 60 * 60e3) { plannedSwitch = null; updatePlanItem(); log.info('Planned switch dropped after an hour'); return; }
   const busy = [...sessions.values()].some((s) => !s.done && Date.now() - s.at < 10 * 60e3);
   if (busy) return;
+  // The reload ends subagents. Not worth waiting for once the limit is about to stop them anyway.
+  const working = agents.running();
+  if (working && !limitEnds()) {
+    if (p.waitsFor !== working) {
+      if (!p.waitsFor) log.info(`Planned switch waits for ${working} running agent(s)`);
+      p.waitsFor = working;
+      updatePlanItem();
+    }
+    return;
+  }
+  if (working) log.info(`Planned switch goes ahead with ${working} agent(s) running: the limit is about to run out`);
   plannedSwitch = null;
   updatePlanItem();
   lastToolSwitch = Date.now();
@@ -1953,13 +1967,7 @@ function updateStatus() {
   statusItem.text = (override ? '$(warning) ' : '') + text;
   statusItem.color = themeColor(cur.color);
 
-  const lines = [t('Account: {0}', cur.name)];
-  if (id?.email) lines.push(t('E-mail: {0}', id.email));
-  if (id?.plan) lines.push(t('Plan: {0}', id.plan));
-  if (id?.organization) lines.push(t('Organization: {0}', id.organization));
-  if (id && !id.loggedIn) lines.push(t('Not logged in'));
-  lines.push(t('Folder: {0}', configDirOf(cur)), t('Mode: {0}', modeLabel(cur.mode)));
-  if (cfg('shareHistory')) lines.push(t('History: shared'));
+  const lines = [identityLine(cur)].filter(Boolean);
   const d = resolveDefault();
   if (d?.source === 'repo') lines.push(t('Repository default: {0}', d.account.name));
   if (d?.source === 'rule') lines.push(t('Default by rule {0}: {1}', d.pattern, d.account.name));
@@ -2026,10 +2034,11 @@ function renderAccountItems() {
     const md = new vscode.MarkdownString(`**${name}**${isCur ? ' — ' + t('active') : ''}\n\n`, true);
     if (loggedOut) md.appendMarkdown(`$(sign-in) ${t('Logged out. Click to log in.')}\n\n`);
     if (data) md.appendMarkdown(limitsTable(data) + `\n\n${t('checked')} ${fmtClock(data.at)}\n\n`);
-    const full = data && !stale && paceFullAt(a);
-    if (full) md.appendMarkdown(`$(flame) ${t('At this pace the 5-hour limit is used up in {0}.', notices.fmtLeft(full))}\n\n`);
+    const f5 = data && !stale && paceFullAt(a, 5), f7 = data && !stale && paceFullAt(a, 7);
+    if (f5 && !(f7 < f5 && f7)) md.appendMarkdown(`$(flame) ${t('At this pace the 5-hour limit is used up in {0}.', notices.fmtLeft(f5))}\n\n`);
+    else if (f7) md.appendMarkdown(`$(flame) ${t('At this pace the weekly limit is used up in {0}.', notices.fmtLeft(f7))}\n\n`);
     const ends = !loggedOut && loginEnds(a);
-    if (ends) md.appendMarkdown(`$(key) ${ends.soon ? t('The login ends soon: log in again by {0} (More > Manage accounts).', notices.fmtDay(ends.by)) : t('Log in again by {0}.', notices.fmtDay(ends.by))}\n\n`);
+    if (ends) md.appendMarkdown(`$(key) ${ends.soon ? t('The login ends soon: log in again by {0} (gear next to the account in the menu).', notices.fmtDay(ends.by)) : t('Log in again by {0}.', notices.fmtDay(ends.by))}\n\n`);
     if (stale) {
       md.appendMarkdown(`$(history) ${data
         ? t('Last known numbers: the login renews only while this account is in use. Windows whose reset time passed are shown as 0%.')
@@ -2091,10 +2100,10 @@ function readSharedLimits() {
 }
 
 const samples = new Map(); // id -> numbers of the last hour
-// When the 5-hour limit runs out at the current pace; null when it does not before the reset.
-const paceFullAt = (a) => {
+// When a limit (5 = 5-hour, 7 = weekly) runs out at the current pace; null when it does not before the reset.
+const paceFullAt = (a, k) => {
   const d = limitsCache.get(a.id)?.data;
-  const at = d && fullAt(samples.get(a.id), project(d));
+  const at = d && fullAt(samples.get(a.id), project(d), k);
   return at && at > Date.now() ? at : null;
 };
 let limitsRunning = false;
@@ -2173,16 +2182,12 @@ async function cmdClickAccount(id) {
   await selectAccount(a);
 }
 
-// Removing an account and the rarer actions live in "Manage accounts...".
 function accountButtons(a) {
+  const manage = { iconPath: new vscode.ThemeIcon('gear'), tooltip: t('Manage: name, color, login, folder...'), action: 'manage' };
   if (identityOf(a)?.loggedIn === false) {
-    return [{ iconPath: new vscode.ThemeIcon('sign-in'), tooltip: t('Log in'), action: 'login' }];
+    return [{ iconPath: new vscode.ThemeIcon('sign-in'), tooltip: t('Log in'), action: 'login' }, manage];
   }
-  return [
-    { iconPath: new vscode.ThemeIcon('edit'), tooltip: t('Rename'), action: 'rename' },
-    { iconPath: new vscode.ThemeIcon('symbol-color'), tooltip: t('Appearance'), action: 'appearance' },
-    { iconPath: new vscode.ThemeIcon('sign-out'), tooltip: t('Log out'), action: 'logout' },
-  ];
+  return [manage];
 }
 
 function limitsLine(a) {
@@ -2226,12 +2231,8 @@ function pick(items, placeHolder) {
 }
 
 async function runAccountAction(action, a) {
-  if (action === 'rename') return rename(a);
-  if (action === 'appearance') return cmdAppearance(a);
   if (action === 'login') return loginTerminal(a);
-  if (action === 'logout') return logout(a);
-  if (action === 'remove') return remove(a);
-  if (action === 'env') return cmdEditEnv(a);
+  if (action === 'manage') return manageAccount(a);
 }
 
 async function pickMode() {
@@ -2239,12 +2240,12 @@ async function pickMode() {
     [
       {
         label: '$(link) ' + t('Shared profile'),
-        detail: t('Uses the same configuration as ~/.claude (settings, CLAUDE.md, agents, commands, skills...). Login and history stay separate. Changes to that configuration apply to every shared account.'),
+        detail: t('Your settings, CLAUDE.md, skills and agents from ~/.claude, with its own login.'),
         mode: 'shared',
       },
       {
         label: '$(lock) ' + t('Isolated profile'),
-        detail: t('Configuration, history and login fully separate. CLAUDE.md, agents, skills and settings.json from ~/.claude do not apply to this account.'),
+        detail: t('Starts empty: nothing from ~/.claude applies, except history if you share it.'),
         mode: 'isolated',
       },
     ],
@@ -2350,8 +2351,14 @@ async function cmdSwitch() {
   refreshAllIdentities().catch(() => null);
   const items = allAccounts().map((a) => accountItem(a));
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+  items.push({
+    label: `${isFullAuto() ? '$(pass-filled)' : '$(circle-large-outline)'} ${t('Full auto')}`,
+    description: isFullAuto() ? t('on · Claude switches accounts and goes on by itself') : t('off · let Claude switch accounts and go on by itself'),
+    action: 'claudeAccounts.fullAuto',
+  });
+  items.push({ label: '$(graph) ' + t('Token usage'), action: 'claudeAccounts.showUsage' });
   items.push({ label: '$(add) ' + t('Add account...'), action: 'claudeAccounts.add' });
-  items.push({ label: '$(gear) ' + t('More...'), more: true });
+  items.push({ label: '$(ellipsis) ' + t('More...'), description: t('shared history, repository default, artifacts, settings'), more: true });
 
   const r = await pick(items, t('Current account: {0}', cur.name));
   if (!r) return;
@@ -2378,23 +2385,17 @@ async function cmdMore() {
   ];
   if (currentRepo) {
     const d = resolveDefault();
-    items.push(sep(t('This repository')));
-    items.push({
-      label: '$(pin) ' + t('Set default account for this repository...'),
-      description: d?.source === 'repo' ? t('now: {0}', d.account.name) : undefined,
+    items.push(sep(t('This repository')), {
+      label: '$(pin) ' + t('Default account...'),
+      description: !d ? t('none') : d.source === 'rule' ? t('{0}, by rule {1}', d.account.name, d.pattern) : d.account.name,
       action: 'claudeAccounts.setRepoDefault',
     });
-    if (d?.source === 'repo') items.push({ label: '$(pinned-dirty) ' + t('Clear repository default'), action: 'claudeAccounts.clearRepoDefault' });
-    items.push({ label: '$(list-filter) ' + t('Add default-account rule...'), action: 'claudeAccounts.addRule' });
   }
   items.push(
-    sep(t('Usage')),
-    { label: '$(graph) ' + (shared ? t('Token usage (local logs)...') : t('Token usage by account (local logs)...')), action: 'claudeAccounts.showUsage' },
-    { label: '$(refresh) ' + t('Refresh plan limits'), action: 'claudeAccounts.refreshLimits' },
     sep(t('Tools')),
     { label: '$(preview) ' + t('Artifacts (local preview)'), action: 'claudeAccounts.showArtifacts' },
-    { label: '$(output) ' + t('Show logs'), action: 'claudeAccounts.showLogs' },
     { label: '$(settings) ' + t('Settings'), settings: true },
+    { label: '$(output) ' + t('Show logs'), action: 'claudeAccounts.showLogs' },
   );
   const r = await vscode.window.showQuickPick(items, { placeHolder: t('More') });
   if (!r) return;
@@ -2450,37 +2451,78 @@ async function cmdAdd() {
 }
 
 async function cmdManage() {
-  // No row buttons here: the next step lists the same actions.
   const r = await pick(allAccounts().map((a) => accountItem(a, { buttons: false })), t('Which account?'));
-  if (!r) return;
-  const a = r.item.account;
+  if (r) await manageAccount(r.item.account);
+}
 
+async function manageAccount(a) {
+  const loggedOut = identityOf(a)?.loggedIn === false;
+  const sep = (label) => ({ label, kind: vscode.QuickPickItemKind.Separator });
+  const own = a.id !== DEFAULT_ID;
   const actions = [
-    identityOf(a)?.loggedIn === false
-      ? { label: '$(sign-in) ' + t('Log in'), run: () => loginTerminal(a) }
-      : { label: '$(sign-out) ' + t('Log out'), run: () => logout(a) },
-    ...(identityOf(a)?.loggedIn === false ? [] : [{
-      label: '$(key) ' + t('Log in again'), description: loginEnds(a) ? t('by {0}', notices.fmtDay(loginEnds(a).by)) : '', run: () => loginTerminal(a),
-    }]),
     { label: '$(edit) ' + t('Rename'), run: () => rename(a) },
-    { label: '$(symbol-color) ' + t('Appearance (color, icon, image)'), run: () => cmdAppearance(a) },
+    { label: '$(symbol-color) ' + t('Color, icon or image'), run: () => cmdAppearance(a) },
+    sep(t('Login')),
+    { label: '$(sign-in) ' + (loggedOut ? t('Log in') : t('Log in again')), description: !loggedOut && loginEnds(a) ? t('by {0}', notices.fmtDay(loginEnds(a).by)) : '', run: () => loginTerminal(a) },
+    ...(loggedOut ? [] : [{ label: '$(sign-out) ' + t('Log out'), run: () => logout(a) }]),
+    sep(t('Configuration')),
     { label: '$(symbol-variable) ' + t('Environment variables'), run: () => cmdEditEnv(a) },
+    { label: '$(folder-opened) ' + t('Open account folder'), run: () => vscode.env.openExternal(vscode.Uri.file(configDirOf(a))) },
   ];
-  if (a.id !== DEFAULT_ID) {
-    actions.push(
-      a.mode === 'shared'
-        ? { label: '$(lock) ' + t('Switch to isolated profile'), run: () => toIsolated(a) }
-        : { label: '$(link) ' + t('Switch to shared profile'), run: () => toShared(a) }
-    );
+  if (own) {
+    actions.push(a.mode === 'shared'
+      ? { label: '$(lock) ' + t('Switch to isolated profile'), description: t('own copy of settings, skills...'), run: () => toIsolated(a) }
+      : { label: '$(link) ' + t('Switch to shared profile'), description: t('use settings, skills... from ~/.claude'), run: () => toShared(a) });
     if (a.mode === 'shared' || historyItems().length) {
-      actions.push({ label: '$(sync) ' + t('Relink shared items'), run: () => relink(a) });
+      actions.push({ label: '$(sync) ' + t('Repair links'), description: t('when something shared is missing on this account'), run: () => relink(a) });
     }
-    actions.push({ label: '$(trash) ' + t('Remove'), run: () => remove(a) });
+    actions.push(sep(''), { label: '$(trash) ' + t('Remove account'), run: () => remove(a) });
   }
-  actions.splice(actions.length - (a.id !== DEFAULT_ID ? 1 : 0), 0,
-    { label: '$(folder-opened) ' + t('Open account folder'), run: () => vscode.env.openExternal(vscode.Uri.file(configDirOf(a))) });
   const act = await vscode.window.showQuickPick(actions, { placeHolder: `${a.name} · ${modeLabel(a.mode)}` });
   if (act) await act.run();
+}
+
+// Full auto: everything needed for Claude to watch the limits, change accounts and go on without the user.
+const FULL_AUTO = { claudeTools: 'auto', autoSwitchOnLimit: true, 'experimental.autoContinue': true };
+const FULL_AUTO_NEEDS = { planLimits: true, continueAcrossAccounts: true, remindOnLimitReset: true, reloadBehavior: 'always' };
+const isFullAuto = () => !!cfg('shareHistory') && Object.entries({ ...FULL_AUTO, ...FULL_AUTO_NEEDS }).every(([k, v]) => cfg(k) === v);
+let settingFullAuto = false; // this window reloads anyway: no separate question about the tools
+
+async function cmdFullAuto() {
+  const set = async (values) => {
+    const c = vscode.workspace.getConfiguration('claudeAccounts');
+    for (const [k, v] of Object.entries(values)) if (cfg(k) !== v) await c.update(k, v, vscode.ConfigurationTarget.Global);
+  };
+  if (isFullAuto()) {
+    const off = t('Turn off');
+    const ok = await vscode.window.showWarningMessage(t('Turn off full auto?'), {
+      modal: true, detail: t('Claude no longer switches accounts, and nothing is typed for you. Notices about limits stay on. History stays shared.'),
+    }, off);
+    if (ok !== off) return;
+    await set({ claudeTools: 'off', autoSwitchOnLimit: false, 'experimental.autoContinue': false });
+    vscode.window.setStatusBarMessage(t('$(check) Full auto is off'), 5e3);
+    return;
+  }
+  const on = t('Turn on and reload');
+  const share = !cfg('shareHistory');
+  const ok = await vscode.window.showWarningMessage(t('Turn on full auto?'), {
+    modal: true,
+    detail: [
+      t('Claude sees the limits of all your accounts, switches between them without asking, and goes on where it stopped.'),
+      process.platform === 'win32'
+        ? t('Once you are idle, this window comes to the front and real keystrokes are typed into Claude Code. A window that pops up at that moment could receive them.')
+        : t('Going on by itself works on Windows only; here the message waits in the input box.'),
+      t('Conversations are sent with whichever account is in use.'),
+      share ? t('History is not shared yet: the history of all accounts is merged into ~/.claude. Nothing is deleted. Close the Claude Code panel in other windows first.') : '',
+    ].filter(Boolean).join('\n\n'),
+  }, on);
+  if (ok !== on) return;
+  settingFullAuto = true;
+  try {
+    await set({ ...FULL_AUTO_NEEDS, ...FULL_AUTO });
+    const extra = share ? await shareHistoryNow() : '';
+    await maybeReload(t('Full auto is on.') + (extra ? ' ' + extra : ''));
+  } finally { setTimeout(() => { settingFullAuto = false; }, 2000); }
 }
 
 async function saveRecordPatch(id, patch) {
@@ -2511,7 +2553,7 @@ async function toShared(a) {
 
 async function relink(a) {
   let msg = '';
-  if (a.mode === 'shared') { msg += describe(linkSharedItems(a.dir, { replaceLocal: true })); syncMcpServers(a.dir); }
+  if (a.mode === 'shared') { msg += describe(linkSharedItems(a.dir, { replaceLocal: true, mergeDirs: true, tag: a.id })); syncMcpServers(a.dir); }
   if (historyItems().length) msg += describe(linkHistory(a.dir, a.id));
   vscode.window.showInformationMessage(t('Items relinked in "{0}".', a.name) + msg);
 }
@@ -2690,6 +2732,25 @@ function onShareHistoryChanged() {
   setShareHistory(!now).then(cmdToggleHistory).catch(() => null);
 }
 
+// Turns sharing on and merges what each account has. Returns a summary.
+async function shareHistoryNow() {
+  await setShareHistory(true);
+  const accounts = getAccounts();
+  const total = { merged: 0, conflicts: [], skipped: [] };
+  for (const a of accounts) {
+    const r = linkHistory(a.dir, a.id);
+    total.merged += r.merged;
+    total.conflicts.push(...r.conflicts);
+    total.skipped.push(...r.skipped.map((x) => `${a.name}: ${x}`));
+  }
+  return [
+    t('History shared across {0} accounts.', accounts.length + 1),
+    total.merged ? t('{0} items merged.', total.merged) : '',
+    total.conflicts.length ? t('Conflicts: {0}.', total.conflicts.join(', ')) : '',
+    total.skipped.length ? t('Skipped: {0}.', total.skipped.join('; ')) : '',
+  ].filter(Boolean).join(' ');
+}
+
 async function cmdToggleHistory() {
   const enabled = !!cfg('shareHistory');
   const accounts = getAccounts();
@@ -2701,25 +2762,12 @@ async function cmdToggleHistory() {
       t('Share history across all accounts?'),
       {
         modal: true,
-        detail: t('Items: {0}.\n\nThe history each account already has is merged into ~/.claude (nothing is deleted; conflicting files are kept alongside with the suffix .conflict-<account>), and every account will see the same conversations.\n\nClose the Claude Code panel in other windows before continuing.', items.join(', ')),
+        detail: t('Every account will see the same conversations, and Claude the same memory of your projects. What each account already has is merged into ~/.claude; nothing is deleted (conflicting files are kept as .conflict-<account>).\n\nClose the Claude Code panel in other windows before continuing.'),
       },
       shareBtn
     );
     if (ok !== shareBtn) return;
-    await setShareHistory(true);
-    const total = { merged: 0, conflicts: [], skipped: [] };
-    for (const a of accounts) {
-      const r = linkHistory(a.dir, a.id);
-      total.merged += r.merged;
-      total.conflicts.push(...r.conflicts);
-      total.skipped.push(...r.skipped.map((x) => `${a.name}: ${x}`));
-    }
-    const extra = [
-      total.merged ? t('{0} items merged.', total.merged) : '',
-      total.conflicts.length ? t('Conflicts: {0}.', total.conflicts.join(', ')) : '',
-      total.skipped.length ? t('Skipped: {0}.', total.skipped.join('; ')) : '',
-    ].filter(Boolean).join(' ');
-    return maybeReload(t('History shared across {0} accounts.', accounts.length + 1) + (extra ? ' ' + extra : ''));
+    return maybeReload(await shareHistoryNow());
   }
 
   const copyBtn = t('Copy current history');
@@ -2739,8 +2787,13 @@ async function cmdToggleHistory() {
 async function cmdSetRepoDefault() {
   currentRepo = currentRepo || (await detectRepo());
   if (!currentRepo) return vscode.window.showWarningMessage(t('Open a folder to set a default account.'));
-  const r = await pick(allAccounts().map((a) => accountItem(a, { markCurrent: false, buttons: false })), t('Default account for {0}', currentRepo.label));
+  const items = allAccounts().map((a) => accountItem(a, { markCurrent: false, buttons: false }));
+  items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+  if (getRepoDefaults()[currentRepo.key]) items.push({ label: '$(pinned-dirty) ' + t('No default for this repository'), run: cmdClearRepoDefault });
+  items.push({ label: '$(list-filter) ' + t('Rule for several repositories...'), description: t('by folder or git organization'), run: cmdAddRule });
+  const r = await pick(items, t('Default account for {0}', currentRepo.label));
   if (!r) return;
+  if (r.item.run) return r.item.run();
   const acc = r.item.account;
   const map = { ...getRepoDefaults(), [currentRepo.key]: acc.id };
   await saveRepoDefaults(map);
@@ -2816,32 +2869,20 @@ async function cmdShowUsage() {
   const results = await Promise.all(targets.map(async (a) => ({ a, u: await computeUsage(a).catch(() => null) })));
   const usd = (s) => '$' + s.cost.toFixed(2) + (s.unpriced ? '+' : '');
   const items = results.flatMap(({ a, u }) => {
-    const head = {
-      label: shared ? t('All accounts (history is shared)') : a.name,
-      description: u ? t('today: {0} · 7 days: {1}', formatTokens(totalTokens(u.today)), formatTokens(totalTokens(u.week))) : t('no data'),
-      detail: u
-        ? t('7 days: input {0} · output {1} · cache write {2} · cache read {3} · {4} responses',
-          formatTokens(u.week.input), formatTokens(u.week.output), formatTokens(u.week.cacheWrite), formatTokens(u.week.cacheRead), u.week.messages)
-        : undefined,
-    };
-    if (!u) return [head];
-    const periods = [
-      [t('Today'), daysAgo(0)], [t('7 days'), daysAgo(6)], [t('30 days'), daysAgo(29)],
-      [t('Since {0}', firstDay(u.days) || '—'), ''],
-    ];
-    return [head, ...periods.map(([label, from]) => {
+    const head = shared ? [] : [{ label: a.name, kind: vscode.QuickPickItemKind.Separator }];
+    if (!u || !firstDay(u.days)) return [...head, { label: t('no data') }];
+    const since = firstDay(u.days).split('-').reverse().join('.');
+    const periods = [[t('Today'), daysAgo(0)], [t('7 days'), daysAgo(6)], [t('30 days'), daysAgo(29)], [t('Since {0}', since), '']];
+    return [...head, ...periods.map(([label, from]) => {
       const s = sumDays(u.days, from);
-      return {
-        label: `    ${label}`,
-        description: t('{0} tokens · ≈ {1} at API prices', formatTokens(totalTokens(s.totals)), usd(s)),
-      };
+      return { label, description: t('{0} tokens · ≈ {1} at API prices', formatTokens(totalTokens(s.totals)), usd(s)) };
     })];
   });
   qp.items = items;
   qp.busy = false;
   qp.placeholder = shared
-    ? t('Usage cannot be split by account while history is shared.')
-    : t('Tokens recorded on this machine (local logs only; other devices are not included).');
+    ? t('All accounts together (history is shared), on this machine')
+    : t('Tokens used on this machine');
 }
 
 // Finds account folders that are not registered (e.g. created by an earlier install).
@@ -2920,7 +2961,7 @@ function allowConfigDirWrites(dir) {
   if (!add.length && keep.length === allow.length) return;
   j.permissions.allow = keep;
   try {
-    fs.writeFileSync(f, JSON.stringify(j, null, 2) + '\n'); // writes through a link, keeping it
+    writeAtomic(f, JSON.stringify(j, null, 2) + '\n');
     if (add.length) log.info(`Allowed plan/memory writes in ${f}: ${add.join(', ')}`);
     if (keep.length < all.length) log.info(`Removed ${all.length - keep.length} rule(s) without effect from ${f}`);
   } catch (e) {
@@ -2928,7 +2969,26 @@ function allowConfigDirWrites(dir) {
   }
 }
 
+// A skill, agent or command made on a shared account while ~/.claude has no such folder yet lands in the
+// account's own folder, where no other account sees it. Moved to ~/.claude and linked. Not plugins: their
+// files hold paths into the account's folder.
+function adoptNewItems() {
+  for (const a of getAccounts()) {
+    if (a.mode !== 'shared' || !a.dir) continue;
+    const own = configItems().filter((i) => {
+      if (i === 'plugins' || fs.existsSync(path.join(homeClaudeDir(), i))) return false;
+      try { return !fs.lstatSync(path.join(a.dir, i)).isSymbolicLink(); } catch { return false; }
+    });
+    for (const i of own) {
+      try {
+        log.info(`${i} of ${a.name} moved to ~/.claude, for every shared account:${describe(linkItems(a.dir, [i], { merge: true, tag: a.id }))}`);
+      } catch (e) { log.warn(`Could not share ${i} of ${a.name}: ${e.message}`); }
+    }
+  }
+}
+
 async function checkSharedHealth() {
+  adoptNewItems();
   const cur = selectedAccount();
   // Items that appeared in ~/.claude after the account was set up (e.g. agents): the account has
   // nothing there, so linking loses nothing and needs no question.
@@ -2948,6 +3008,10 @@ async function checkSharedHealth() {
     try {
       const st = fs.lstatSync(d);
       if (!st.isFile() || !fs.statSync(s).isFile()) continue;
+      if (historyItems().includes(i)) { // both may have new lines: keep all of them
+        log.info(`Repaired rewritten link ${i} for ${cur.name}:${describe(linkItems(cur.dir, [i], { merge: true, tag: cur.id }))}`);
+        continue;
+      }
       const same = fs.readFileSync(d).equals(fs.readFileSync(s));
       if (!same) {
         if (st.mtimeMs <= fs.statSync(s).mtimeMs) continue; // ~/.claude is newer: ask the user
@@ -3079,6 +3143,7 @@ async function activate(context) {
     reg('claudeAccounts.switchToPrevious', cmdSwitchToPrevious),
     reg('claudeAccounts.add', cmdAdd),
     reg('claudeAccounts.manage', cmdManage),
+    reg('claudeAccounts.fullAuto', cmdFullAuto),
     reg('claudeAccounts.setRepoDefault', cmdSetRepoDefault),
     reg('claudeAccounts.clearRepoDefault', cmdClearRepoDefault),
     reg('claudeAccounts.addRule', cmdAddRule),
@@ -3141,6 +3206,13 @@ async function activate(context) {
   startPreview().catch(() => null);
   const limitsTimer = setInterval(() => { watchCredentials(); refreshLimits(); checkResetReminderDue(); runPlannedSwitch(); checkLogins().catch(() => null); }, 60e3); // also picks up new accounts
   const countdownTimer = setInterval(renderAccountItems, 30e3); // keeps reset countdowns current, no requests
+  let readingTrees = false;
+  const treesTimer = setInterval(async () => {
+    if (readingTrees || !folderPath() || toolsMode() === 'off') return;
+    readingTrees = true;
+    try { await agents.refreshTrees(folderPath()); } catch (e) { log.warn('Agents\' copies of the repository:', e?.message || e); } finally { readingTrees = false; }
+  }, 2 * 60e3);
+  context.subscriptions.push({ dispose: () => clearInterval(treesTimer) });
   const awakeTimer = setInterval(updateAwake, 20e3);
   context.subscriptions.push({ dispose: () => { clearInterval(awakeTimer); if (awakeProc) awakeProc.kill(); } });
   context.subscriptions.push({ dispose: () => { clearTimeout(usageTimer); clearInterval(limitsTimer); clearInterval(countdownTimer); unwatchCredentials(); } });

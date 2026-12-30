@@ -45,22 +45,27 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 
 **Usage**
 - 5-hour and 7-day plan limits per account, in the status bar, tooltip and picker
-- Tokens used today, over 7 and 30 days and all time, with what it would cost at API prices. Daily totals are kept, so the history outlasts Claude Code's log cleanup.
+- Tokens used today, over 7 and 30 days and all time, with what it would cost at API prices. Daily totals are kept, so the history outlasts Claude Code's log cleanup. Accounts with shared history have one total.
 - Notice at 90% of a limit, and again when it is used up, with a one-click switch to the account with the most left
-- The account tooltip says when the 5-hour limit runs out at your current pace
+- The account tooltip says when a limit runs out at your current pace
 - Reminder before an account's login ends, also for accounts you are not using
 
 **Same conversation, another account** (with [shared history](#settings) on)
 - A conversation started on one account goes on after a switch, where Claude Code by itself would refuse it
-- Conversations of 100k tokens or more are compacted first, so the new account does not have to read all of it again
+- Conversations of 100k tokens or more are compacted first, so the new account does not have to read all of it again. One you left so long that its prompt cache expired is not: that would cost a full read of a conversation you may be done with
 - When a limit resets, Switchboard offers to continue the interrupted conversation. On Windows it can do that by itself (experimental).
+
+**Full auto** (off by default)
+- One switch in the account menu: Claude watches the limits, changes accounts and goes on where it stopped. It turns on shared history, the tools below (`auto`), `autoSwitchOnLimit` and, on Windows, `experimental.autoContinue`, after telling you what that means.
 
 **Tools for Claude** (off by default, `claudeAccounts.claudeTools`)
 - `accounts_status`: Claude sees the limits, reset times and pace of all your accounts
 - `switch_account`: Claude asks you to switch (`ask`) or does it by itself (`auto`) once it ends its turn, then goes on with its own note
 - `continue_after_reset`: with no account left, Claude goes on when the first limit resets
 - `compact_conversation`: Claude shortens its own long conversation at a natural break, keeps what it names, and goes on
-- While working, Claude is told when 85% and 95% of the limit is used
+- While working, Claude is told when a limit, 5-hour or weekly, runs out in about 30 and 10 minutes at the current pace (at 85% and 95% while the pace is not known yet), and when it resets. With the reset less than 20 minutes away it stays on the account and goes on after it
+- While Claude leads several subagents, it gets a short status every 5 minutes: who works on what, for how long and with what share of the use, how fast the limit goes, and only when it happens: who is silent, keeps failing, has grown too large or has not committed for 20 minutes (in its own git worktree), which file two agents edit at once, and when the computer runs short of memory. Read from the local logs, so it costs only those few lines
+- A planned switch waits for running subagents, since the reload would end them, unless the limit is about to run out
 - What is planned shows in the status bar; a click cancels it
 - After turning the tools on, reload every open VS Code window
 
@@ -81,9 +86,9 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.scope` | `workspace` | `workspace`: each window or repo remembers its account. `user`: one account everywhere. |
 | `claudeAccounts.accountsRoot` | `~/.claude-accounts` | Where account folders live. |
 | `claudeAccounts.sharedItems` | settings, CLAUDE.md, agents… | What shared-profile accounts reuse from `~/.claude`. |
-| `claudeAccounts.shareHistory` | `false` | Shared conversation history. Change it with the **Share history** command so existing history is merged. |
+| `claudeAccounts.shareHistory` | `false` | Shared conversation history and project memory. Change it with the **Share history** command so existing history is merged. |
 | `claudeAccounts.continueAcrossAccounts` | `true` | With shared history, a conversation goes on after a switch instead of being refused by Claude Code. Its earlier messages are then sent with the new account. |
-| `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. |
+| `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. Skipped when its prompt cache has expired, unless the switch itself continues the conversation. |
 | `claudeAccounts.historyItems` | projects, history.jsonl… | What counts as history. |
 | `claudeAccounts.autoApplyRepoDefault` | `true` | Apply the repository's account when it opens. |
 | `claudeAccounts.reloadBehavior` | `always` | Reload after switching: `ask`, `always` or `never`. A reload closes the open Claude Code conversation and terminals. |
@@ -98,7 +103,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.artifactPreviewPort` | `4999` | Port of the preview. |
 | `claudeAccounts.suggestSwitchOnLimit` | `true` | Offer a switch when you hit a limit. |
 | `claudeAccounts.autoSwitchOnLimit` | `false` | Switch to the account with the most left without asking. |
-| `claudeAccounts.warnAtPercent` | `90` | Offer a switch before the limit is used up. `0` turns it off. |
+| `claudeAccounts.warnAtPercent` | `90` | Offer a switch before the limit is used up. `0` turns it off. Not shown with `claudeTools` on `auto`. |
 | `claudeAccounts.claudeTools` | `off` | Tools for Claude to see all limits and switch accounts: `off`, `ask` (you confirm each switch) or `auto`. |
 | `claudeAccounts.claudeToolsAccounts` | `[]` | Accounts those tools may use. Empty: all. |
 | `claudeAccounts.remindOnLimitReset` | `true` | When the limit resets, offer to continue the interrupted conversation. |
@@ -124,6 +129,16 @@ A pattern that starts with `~`, `/` or a drive letter matches the folder path. A
 </details>
 
 <details>
+<summary><b>Typing by itself (experimental, Windows)</b></summary>
+
+`experimental.autoContinue` and `experimental.keepCacheWarm` bring the VS Code window to the front and type real keystrokes into Claude Code, once keyboard and mouse have been idle for the set time (60 s by default). Keystrokes go to whatever is in front, so a window that pops up at that moment could receive them.
+
+- **Continue** types `continue`, or Claude's own note when Claude planned the step with its tools. After a limit reset it retries every minute for up to 6 hours. Several waiting windows take turns.
+- **Keep the cache warm** types `[keep-alive] Reply only with OK and do nothing else.` shortly before the prompt cache of a large conversation (100k tokens by default) expires. Each ping reads the whole context and adds two messages. It stops after `keepCacheWarmPings` pings (2) until you send a prompt, and is skipped while Claude works or a limit is used up.
+
+</details>
+
+<details>
 <summary><b>How it works</b></summary>
 
 Claude Code reads its configuration folder from `CLAUDE_CONFIG_DIR`. Each account is a folder under `~/.claude-accounts/`. Switchboard sets that variable for the window, and for its terminals, before Claude Code starts. That is why it activates on startup.
@@ -139,6 +154,8 @@ A conversation belongs to the account it was started on, and Claude Code refuses
 
 - Don't set `CLAUDE_CONFIG_DIR` in `claudeCode.environmentVariables`. It overrides switching everywhere. Switchboard detects this and offers to remove it.
 - If `/status` shows the wrong account right after startup, reload the window once.
+- MCP servers go from `~/.claude` to the shared accounts, not back: one added while on another account stays there. Add it to the default account to have it everywhere.
+- Plans are kept per account: Claude Code does not save them through a link.
 - If a tool replaces a shared file instead of editing it, the link breaks. Switchboard offers **Relink** and keeps a `.bak` copy.
 - After a switch Claude keeps the messages but not its earlier thinking: Claude Code ties that to the organization it was written in.
 - Continuing by itself works on Windows only and types real keystrokes, so it waits until you are idle. Elsewhere the text waits in the input box.

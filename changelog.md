@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.7.1
+
+- Fix: token totals no longer start over or shrink. Accounts with shared history each kept a history of their own, so a new account knew only the last days; they now share one, and the separate ones (also of deleted accounts) are merged into it. A day counted again after its logs were deleted keeps the larger number, and days missed while VS Code was closed are caught up.
+- Fix: a skill, agent or command made on a shared account before `~/.claude` had such a folder was visible on that account only. It now moves to `~/.claude`. **Repair links** adds what an account made in its own folder to the shared one instead of leaving it in a `.bak` folder.
+- Fix: sharing history a second time could overwrite the `.conflict-<account>` copies of the first; Claude's memory index (`MEMORY.md`) is now merged line by line, so memories of every account are found; repairing a rewritten `history.jsonl` keeps the lines of both sides.
+- Settings files of Claude Code are replaced in one step, so it never reads a half-written one.
+- New **Full auto** switch in the account menu: sets everything Claude needs to watch limits, change accounts and go on by itself, or turns it off.
+- Simpler menus: a gear next to each account opens everything about it; token usage is in the first menu; default account, clearing it and rules are one entry; limits refresh by themselves and no longer take a menu line. Shorter account tooltip and token list. Commands are listed under **Switchboard**.
+- The notice before a limit is not shown while `claudeTools` is `auto`: Claude is told and switches by itself.
+- Fix: switching accounts no longer compacts a conversation you left so long that its prompt cache expired (an hour, or 5 minutes, as Claude Code uses it). That read all of it at full price even if you only wanted to start something new. It is still compacted when the switch itself continues it: after a usage limit cut it off, or with a note from Claude.
+- Claude is warned by the time left instead of the percentage: when a limit runs out in about 30 and 10 minutes at the current pace. The pace follows the last 10 minutes when they are faster than the last hour, so many agents started at once count right away, and it covers the weekly limit too. 85% and 95% stay as a fallback. Before, a fuller weekly limit could also hide a 5-hour limit about to run out.
+- Claude sees what its subagents do: `accounts_status` lists those of the last hour (state, time, steps, tokens, context size, share of the use, last sign of life), and while two or more work, a short status with the burn rate comes with a tool call every 5 minutes. It warns about agents that are silent, keep failing, have a very large context or have not committed for 20 minutes in their git worktree, about a file that two of them edit at once, and about a computer short of memory. It is read from the local logs; no agent is asked.
+- A reset less than 20 minutes away is waited for instead of switching: Claude is told to stay, and at a used-up limit `autoSwitchOnLimit` lets the conversation continue on the same account (needs `experimental.autoContinue`; a button switches anyway).
+- A switch planned by Claude waits for running subagents, which the reload would end, unless the limit is about to run out. The status bar shows how many it waits for.
+- The status bar says which limit a number belongs to (`5h`, `7d`) and shows the reset of the weekly limit too.
+- Settings are easier to find your way in: 8 groups instead of 10, shorter descriptions, and values you rarely change (idle times, token thresholds, port, folders) moved to **Advanced** at the end. A setting that depends on another one says so first. Names, defaults and behavior stay the same; the details moved to the README.
+
 ## 2.7.0
 
 - New tool for Claude, `compact_conversation` (with `claudeAccounts.claudeTools` on): Claude compacts its own conversation at a natural break, says what the summary must keep, and goes on with its own note. No account switch and no reload. It waits until Claude ends its turn and, when typed by Switchboard, until you are idle; the status bar shows it and a click cancels it. Refused for conversations under 40k tokens and within 10 minutes of the last time. `accounts_status` now also shows the size of the conversation.
