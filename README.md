@@ -130,12 +130,14 @@ A pattern that starts with `~`, `/` or a drive letter matches the folder path. A
 </details>
 
 <details>
-<summary><b>Typing by itself (experimental, Windows)</b></summary>
+<summary><b>Going on by itself (experimental, Windows)</b></summary>
 
-`experimental.autoContinue` and `experimental.keepCacheWarm` bring the VS Code window to the front and type real keystrokes into Claude Code, once keyboard and mouse have been idle for the set time (60 s by default). Keystrokes go to whatever is in front, so a window that pops up at that moment could receive them.
+`experimental.autoContinue` and `experimental.keepCacheWarm` send messages into a conversation for you. They add a hook to Claude Code's `settings.json` (`asyncRewake`, on `SessionStart` and `Stop`): after each turn a small background command waits for a message from Switchboard, and Claude Code wakes the conversation with it. Nothing is typed, you can go on working, and it also works behind a screen saver or lock screen. It needs Git Bash. Turning both settings off removes the hook.
 
-- **Continue** types `continue`, or Claude's own note when Claude planned the step with its tools. After a limit reset it retries every minute for up to 6 hours. Several waiting windows take turns.
-- **Keep the cache warm** types `[keep-alive] Reply only with OK and do nothing else.` shortly before the prompt cache of a large conversation (100k tokens by default) expires. Each ping reads the whole context and adds two messages. It stops after `keepCacheWarmPings` pings (2) until you send a prompt, and is skipped while Claude works or a limit is used up.
+When that is not possible, the old way is left: once keyboard and mouse have been idle for the set time (60 s by default), the VS Code window comes to the front and the message is typed. Keystrokes go to whatever is in front, so a window that pops up at that moment could receive them. A `/compact` that Claude planned is always typed.
+
+- **Continue** sends `continue`, or Claude's own note when Claude planned the step with its tools. After a limit reset it retries every minute for up to 6 hours. Several waiting windows take turns.
+- **Keep the cache warm** sends `[keep-alive] Reply only with OK and do nothing else.` shortly before the prompt cache of a large conversation (100k tokens by default) expires. Each ping reads the whole context and adds two messages. It stops after `keepCacheWarmPings` pings (2) until you send a prompt, and is skipped while Claude works or a limit is used up.
 
 </details>
 
@@ -159,7 +161,7 @@ A conversation belongs to the account it was started on, and Claude Code refuses
 - Plans are kept per account: Claude Code does not save them through a link.
 - If a tool replaces a shared file instead of editing it, the link breaks. Switchboard offers **Relink** and keeps a `.bak` copy.
 - After a switch Claude keeps the messages but not its earlier thinking: Claude Code ties that to the organization it was written in.
-- Continuing by itself works on Windows only and types real keystrokes, so it waits until you are idle. Elsewhere the text waits in the input box.
+- Continuing by itself works on Windows only. Elsewhere the text waits in the input box.
 - On macOS, logins live in the Keychain, so the plan may not show.
 - The artifact preview shows files as they are on disk. Design pages run on a small local stand-in for the claude.ai runtime (values, loops, conditions, imports, clicks, state), so rare features may differ; files uploaded to claude.ai are not shown, and artifacts in a session scratchpad disappear when Windows cleans its temp folder.
 - Plan limits, usage and artifact detection rely on undocumented Claude Code formats and may break after updates.

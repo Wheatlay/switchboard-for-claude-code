@@ -2,6 +2,7 @@
 
 ## 3.0.0
 
+- Going on by itself and keeping the cache warm no longer need the keyboard: messages are sent to Claude Code in the background through its own `asyncRewake` hook. No window comes to the front, the screen stays off, and there is no waiting until you are idle. Typing is left only for when that fails, and for a planned `/compact`.
 - Optional, for those who also use Codex: `claudeAccounts.showGpt` (off by default) shows the 5-hour and weekly limits and the tokens of its GPT account next to the Claude ones, also in `accounts_status` and the status of the subagents. A click opens Codex. The limits come from Codex's own app server; no token is touched.
 
 ## 2.7.1

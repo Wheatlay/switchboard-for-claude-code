@@ -19,6 +19,7 @@ const { writeAtomic, removeLink, moveFs, mergeInto } = require('./lib/files');
 const notices = require('./lib/notices');
 const codex = require('./lib/codex');
 const mcp = require('./lib/mcp');
+const wake = require('./lib/wake');
 const { AgentTracker, memoryLow } = require('./lib/agents');
 
 const t = (message, ...args) => vscode.l10n.t(message, ...args);
@@ -886,6 +887,7 @@ async function startLimitWatcher(context) {
       if (delivery && o.sessionId && (!delivery.sessionId || o.sessionId === delivery.sessionId)
         && (p === delivery.text || o.type === 'queue-operation')) delivered();
       if (isAccountRefusal(o) && (Date.parse(o.timestamp) || Date.now()) > watchingSince) onAccountRefusal(o.sessionId);
+      noteWakeArrival(o);
       if (p) {
         if (p.includes(KEEP_WARM_MARK)) { keepWarm.pendingSince = 0; continue; } // our own ping arrived: not the user's prompt
         lastSessionId = o.sessionId || lastSessionId;
@@ -1090,7 +1092,35 @@ function takeTypingLock() {
 }
 
 // Returns 'sent', or 'busy' when the user is active or another window is typing (try again later).
+// Hands a message to an idle conversation through its waiting hook (lib/wake.js): no keyboard, no idle time, no
+// window in front, and it works behind a screen saver or lock screen. False = not possible, or it did not
+// show up in the conversation: then the old way, typing, is left.
+const waiters = new wake.Waiters();
+let wakeArrival = null; // { sessionId, done }
+let lastWake = ''; // the conversation the last message went to this way; '' after typing
+async function wakeSession(sessionId, text, { waitMs = 0 } = {}) {
+  if (!sessionId || !watchingSessions || !text || text.startsWith('/')) return false;
+  for (const until = Date.now() + waitMs; !waiters.has(sessionId) && Date.now() < until;) await sleep(500);
+  const message = text === t('continue') ? '[Switchboard] The usage limit is no longer in the way. Go on with the work the user asked for, from where it stopped.'
+    : text.startsWith('[Switchboard]') ? text : `[Switchboard] ${text}`;
+  const arrived = new Promise((resolve) => { wakeArrival = { sessionId, done: resolve }; });
+  if (!waiters.send(sessionId, message)) { wakeArrival = null; return false; }
+  const ok = await Promise.race([arrived, sleep(20e3).then(() => false)]);
+  wakeArrival = null;
+  if (ok) lastWake = sessionId;
+  log.info(ok ? `Sent to session ${sessionId} without typing` : `Session ${sessionId} was waiting, but the message did not show up in it`);
+  return ok;
+}
+function noteWakeArrival(o) {
+  if (!wakeArrival || (o.sessionId && o.sessionId !== wakeArrival.sessionId)) return;
+  const c = o.message?.content ?? o.content;
+  if ((o.type === 'user' || o.type === 'queue-operation') && c && JSON.stringify(c).includes('[Switchboard]')) wakeArrival.done(true);
+}
+
 async function autoContinue(sessionId, opts = {}) {
+  if (await wakeSession(sessionId, opts.text ?? t('continue'), { waitMs: opts.waitMs })) return 'sent';
+  if (opts.cancelled?.()) return 'busy';
+  lastWake = '';
   if ((await userIdleMs()) < (opts.idleMs ?? autoContinueIdleMs())) return 'busy';
   const release = takeTypingLock();
   if (!release) { log.info('Auto-continue: another window is typing, waiting'); return 'busy'; }
@@ -1299,6 +1329,7 @@ async function keepWarmTick() {
   const res = await autoContinue(keepWarm.sessionId, { idleMs: idleSetting('keepCacheWarmIdle', 60), text: `${KEEP_WARM_MARK} ${t('Reply only with OK and do nothing else.')}` });
   if (res === 'sent') {
     keepWarm.pings++;
+    if (lastWake === keepWarm.sessionId) keepWarm.pendingSince = 0; // already seen in the conversation
     log.info(`Keep cache warm: ping ${keepWarm.pings}/${max}, context ${keepWarm.context} tokens`);
     // "sent" only means the keys went out: check that the ping shows up in the conversation.
     setTimeout(() => {
@@ -1324,7 +1355,7 @@ function retryKeepWarm() {
 }
 
 // Tries now and then every minute until the user is idle, for up to a few hours.
-function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue'), then = '' } = {}, onSent) {
+function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue'), then = '', waitMs = 0 } = {}, onSent) {
   stopAutoContinue();
   const run = { cancelled: false, sent: false, pending: null };
   autoContinueRun = run;
@@ -1333,8 +1364,8 @@ function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue
   const tick = async () => {
     autoContinueTimer = null;
     if (run.cancelled) return;
-    if (!logged) { logged = true; log.info(`Auto-continue: waiting until keyboard and mouse are idle for ${Math.round(autoContinueIdleMs() / 1e3)} s, checking every minute`); }
-    run.pending = autoContinue(sessionId, { text, then }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
+    if (!logged) { logged = true; log.info(`Auto-continue: sending as soon as the conversation takes it, else typing once keyboard and mouse are idle for ${Math.round(autoContinueIdleMs() / 1e3)} s, checking every minute`); }
+    run.pending = autoContinue(sessionId, { text, then, waitMs, cancelled: () => run.cancelled }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
     const res = await run.pending;
     run.pending = null;
     if (res === 'sent') { run.sent = true; if (autoContinueRun === run) autoContinueRun = null; return onSent(); }
@@ -1436,6 +1467,8 @@ async function fireResetReminder() {
   if (cfg('experimental.autoContinue') && process.platform === 'win32') {
     const run = startAutoContinue(r.sessionId, { text }, () =>
       vscode.window.setStatusBarMessage(t('$(play) {0}: limit reset, conversation continued', name), 15e3));
+    if (run.pending) await Promise.race([run.pending, sleep(25e3)]);
+    if (run.sent) return;
     const pick = await vscode.window.showInformationMessage(
       t('{0}: limit reset. The conversation continues once you are idle for {1}.', name, idleText(autoContinueIdleMs())), go, t('Don\'t continue'));
     if (run.sent || (!run.pending && autoContinueRun !== run)) return; // already sent, given up or replaced
@@ -1581,16 +1614,23 @@ const toolAccounts = () => {
   return allAccounts().filter((a) => !only.length || only.includes(a.name.toLowerCase()) || only.includes(a.id.toLowerCase()));
 };
 
+// The conversations' waiting line also serves continuing and keep-alive without the tools.
+const wakeOn = () => !!(cfg('experimental.autoContinue') || cfg('experimental.keepCacheWarm')) && wake.canWait(onPath);
+
 function startTools() {
-  if (toolsServer || toolsMode() === 'off') return;
+  if (toolsServer || (toolsMode() === 'off' && !wakeOn())) return;
   toolsServer = mcp.startMcpServer({
     version: ctx.extension.packageJSON.version,
     handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, compact_conversation: toolCompact, limit_notice: toolNotice },
     onAddress: (url) => { const again = !!toolsUrl; toolsUrl = url; if (again) applyEnv(selectedAccount()); },
+    onWait: async (session, res, pid) => {
+      if (wakeOn() && await wake.startedHere(pid) && !res.destroyed) waiters.add(session, res); else res.end();
+    },
     log: (m) => log.warn(m),
   });
 }
 function stopTools() {
+  waiters.releaseAll();
   if (toolsServer) toolsServer.stop();
   toolsServer = null;
   toolsUrl = '';
@@ -1612,7 +1652,8 @@ function registerTools() {
     const settings = path.join(configDirOf(a), 'settings.json');
     try {
       if (mcp.registerHook(settings, on)) log.info(`Limit notices for Claude ${on ? 'added to' : 'removed from'} ${settings}`);
-    } catch (e) { log.warn(`Limit notices for Claude: ${settings} not changed: ${e.message}`); }
+      if (mcp.registerWake(settings, wakeOn())) log.info(`Sending without typing ${wakeOn() ? 'set up in' : 'removed from'} ${settings}`);
+    } catch (e) { log.warn(`Hooks for Claude: ${settings} not changed: ${e.message}`); }
     const { dir, legacy } = identityArgs(a);
     const file = legacy || path.join(dir, '.claude.json');
     try {
@@ -1621,7 +1662,7 @@ function registerTools() {
   }
 }
 async function onToolsSetting() {
-  if (toolsMode() === 'off') stopTools(); else startTools();
+  if (toolsMode() === 'off' && !wakeOn()) stopTools(); else startTools();
   registerTools();
   applyEnv(selectedAccount());
   if (toolsMode() === 'off' || settingFullAuto) return;
@@ -2578,7 +2619,7 @@ async function cmdFullAuto() {
     detail: [
       t('Claude sees the limits of all your accounts, switches between them without asking, and goes on where it stopped.'),
       process.platform === 'win32'
-        ? t('Once you are idle, this window comes to the front and real keystrokes are typed into Claude Code. A window that pops up at that moment could receive them.')
+        ? t('Messages go to Claude Code in the background. Only when that does not work, and you are idle, this window comes to the front and they are typed; a window that pops up at that moment could receive the keys.')
         : t('Going on by itself works on Windows only; here the message waits in the input box.'),
       t('Conversations are sent with whichever account is in use.'),
       share ? t('History is not shared yet: the history of all accounts is merged into ~/.claude. Nothing is deleted. Close the Claude Code panel in other windows first.') : '',
@@ -3228,6 +3269,12 @@ async function activate(context) {
       if (e.affectsConfiguration('claudeCode.environmentVariables') || e.affectsConfiguration('claudeAccounts')) updateStatus();
       if (e.affectsConfiguration('claudeAccounts.planLimits')) { renderAccountItems(); refreshLimits({ force: true }); }
       if (e.affectsConfiguration('claudeAccounts.claudeTools')) onToolsSetting().catch(showError);
+      if (['autoContinue', 'keepCacheWarm'].some((k) => e.affectsConfiguration(`claudeAccounts.experimental.${k}`))) {
+        if (toolsMode() === 'off' && !wakeOn()) stopTools(); else startTools();
+        registerTools();
+        if (!wakeOn()) waiters.releaseAll();
+        applyEnv(selectedAccount());
+      }
       if (e.affectsConfiguration('claudeAccounts.shareHistory')) onShareHistoryChanged();
       if (e.affectsConfiguration('claudeAccounts.showGpt')) { refreshAllIdentities().catch(() => null); refreshLimits(); watchCredentials(); }
       if (e.affectsConfiguration('claudeAccounts.gravatar')) refreshAllIdentities().catch(() => null);
@@ -3319,10 +3366,14 @@ async function restorePendingPrompt(context) {
       await vscode.env.clipboard.writeText(p.draft);
       vscode.window.setStatusBarMessage(t('$(clippy) The text you had typed is in the clipboard.'), 15e3);
     };
-    const run = startAutoContinue(p.sessionId, { forMs: SWITCH_CONTINUE_FOR_MS, text: p.text }, () => {
+    if (wakeOn()) await vscode.commands.executeCommand('claude-vscode.editor.open', p.sessionId).then(undefined, () => null);
+    const run = startAutoContinue(p.sessionId, { forMs: SWITCH_CONTINUE_FOR_MS, text: p.text, waitMs: 12e3 }, () => {
       vscode.window.setStatusBarMessage(t('$(play) {0}: conversation continued', name), 15e3);
       keepDraft();
     });
+    // Usually it is sent within seconds: no question then.
+    if (run.pending) await Promise.race([run.pending, sleep(40e3)]);
+    if (run.sent) return;
     const go = t('Continue now');
     const pick = await vscode.window.showInformationMessage(
       p.note ? t('Claude moved from {0} to {1}. It continues once you are idle for {2}.', p.from, name, idleText(autoContinueIdleMs()))

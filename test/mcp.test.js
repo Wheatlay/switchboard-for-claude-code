@@ -5,7 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { startMcpServer, registerIn, registerHook, serverEntry, plain, forNotice } = require('../lib/mcp');
+const { startMcpServer, registerIn, registerHook, registerWake, serverEntry, plain, forNotice } = require('../lib/mcp');
+const wake = require('../lib/wake');
 const { addSample, pace, fullAt, urgent } = require('../lib/limits');
 const { AgentTracker, memoryLow } = require('../lib/agents');
 const { forClaude, burnLine } = require('../lib/notices');
@@ -188,4 +189,58 @@ test('notice for Claude: time left, reset, agents and where to go', () => {
   assert.match(soon, /resets at 17:00 \(in 15 min\)\. The reset is close: stay on this account/);
   assert.doesNotMatch(soon, /switch_account/);
   assert.strictEqual(burnLine('trail 4', { u5: 62, r5: now + 15 * min, u7: 40, r7: now + 3 * 1440 * min }, { rise: 42, minutes: 9 }, now + 9 * min, null, now), 'trail 4: 5-hour limit 62% (+42% in 9 min), about 9 min left at this pace, resets at 17:00 (in 15 min); weekly limit 40%, resets at 02.01.2027, 16:45 (in 3 d).');
+});
+
+test('wake: a waiting conversation gets the message, one line each, scripts never wait', async () => {
+  const waiters = new wake.Waiters();
+  let url;
+  const s = startMcpServer({ handlers: {}, version: '1', onAddress: (u) => { url = u; }, onWait: (id, res) => waiters.add(id, res) });
+  const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 20)); };
+  const hook = (session, env = {}) => new Promise((resolve) => {
+    const e = { ...process.env, SWITCHBOARD_MCP_URL: url, CLAUDE_CODE_ENTRYPOINT: 'claude-vscode', CLAUDE_PID: '1', ...env };
+    const bash = process.platform === 'win32' ? ['C:/Program Files/Git/bin/bash.exe', 'bash'].find((b) => b === 'bash' || fs.existsSync(b)) : 'bash';
+    const p = spawn(bash, ['-c', wake.COMMAND], { env: e });
+    let err = '';
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('close', (code) => resolve([code, err]));
+    p.stdin.end(JSON.stringify({ session_id: session }));
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepStrictEqual(await hook('a', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }), [0, '']); // claude -p
+    assert.deepStrictEqual(await hook('a', { SWITCHBOARD_MCP_URL: '' }), [0, '']); // outside VS Code
+    assert.strictEqual(waiters.send('a', 'x'), false);
+    const first = hook('a');
+    await until(() => waiters.has('a'));
+    const second = hook('a');
+    assert.deepStrictEqual(await first, [0, '']); // replaced by the next turn's, wakes nobody
+    await until(() => waiters.has('a'));
+    waiters.send('a', '[Switchboard] Zażółć "gęślą" $HOME');
+    assert.deepStrictEqual(await second, [2, '[Switchboard] Zażółć "gęślą" $HOME']);
+    const last = hook('b');
+    await until(() => waiters.has('b'));
+    waiters.releaseAll();
+    assert.deepStrictEqual(await last, [0, '']);
+    assert.strictEqual((await fetch(url.slice(0, -1) + 'x/wait', { method: 'POST', body: '{}' })).status, 403);
+  } finally { s.stop(); }
+});
+
+test('wake: only a process this one started counts as its own', async () => {
+  const child = spawn(process.execPath, ['-e', "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},20000)']);console.log(c.pid);setTimeout(()=>{},20000)"]);
+  const grandchild = await new Promise((r) => child.stdout.once('data', (d) => r(String(d).trim())));
+  try {
+    assert.deepStrictEqual(await Promise.all([wake.startedHere(String(child.pid)), wake.startedHere(grandchild), wake.startedHere('1;x'), wake.startedHere(undefined)]), [true, false, false, false]);
+  } finally { process.kill(Number(grandchild)); child.kill(); }
+});
+
+test('wake: its hooks are added and removed next to others', () => {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sb-wake-')), 'settings.json');
+  const own = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'mine' }] }] }, model: 'x' };
+  fs.writeFileSync(f, JSON.stringify(own));
+  assert.strictEqual(registerWake(f, true), true);
+  assert.strictEqual(registerWake(f, true), false);
+  const j = JSON.parse(fs.readFileSync(f));
+  assert.deepStrictEqual([j.hooks.Stop.length, j.hooks.SessionStart.length], [2, 1]);
+  assert.strictEqual(registerWake(f, false), true);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(f)), own);
 });
