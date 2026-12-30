@@ -62,7 +62,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 - `accounts_status`: Claude sees the limits, reset times and pace of all your accounts
 - `switch_account`: Claude asks you to switch (`ask`) or does it by itself (`auto`) once it ends its turn, then goes on with its own note
 - `continue_after_reset`: with no account left, Claude goes on when the first limit resets
-- `compact_conversation`: Claude shortens its own long conversation at a natural break, keeps what it names, and goes on
+- `compact_conversation`: Claude shortens its own long conversation at a natural break, keeps what it names, and goes on. This runs in the background as soon as its turn ends, also while you work; if you write first, it waits for the end of that turn
 - While working, Claude is told when a limit, 5-hour or weekly, runs out in about 30 and 10 minutes at the current pace (at 85% and 95% while the pace is not known yet), and when it resets. With the reset less than 20 minutes away it stays on the account and goes on after it
 - While Claude leads several subagents, it gets a short status every 5 minutes: who works on what, for how long and with what share of the use, how fast the limit goes, and only when it happens: who is silent, keeps failing, has grown too large or has not committed for 20 minutes (in its own git worktree), which file two agents edit at once, and when the computer runs short of memory. Read from the local logs, so it costs only those few lines
 - A planned switch waits for running subagents, since the reload would end them, unless the limit is about to run out
@@ -134,7 +134,7 @@ A pattern that starts with `~`, `/` or a drive letter matches the folder path. A
 
 `experimental.autoContinue` and `experimental.keepCacheWarm` send messages into a conversation for you. They add a hook to Claude Code's `settings.json` (`asyncRewake`, on `SessionStart` and `Stop`): after each turn a small background command waits for a message from Switchboard, and Claude Code wakes the conversation with it. Nothing is typed, you can go on working, and it also works behind a screen saver or lock screen. It needs Git Bash. Turning both settings off removes the hook.
 
-When that is not possible, the old way is left: once keyboard and mouse have been idle for the set time (60 s by default), the VS Code window comes to the front and the message is typed. Keystrokes go to whatever is in front, so a window that pops up at that moment could receive them. A `/compact` that Claude planned is always typed.
+When that is not possible, the old way is left: once keyboard and mouse have been idle for the set time (60 s by default), the VS Code window comes to the front and the message is typed. Keystrokes go to whatever is in front, so a window that pops up at that moment could receive them. A `/compact` that Claude planned is typed only while its conversation still runs agents or background commands, which a background compact would end.
 
 - **Continue** sends `continue`, or Claude's own note when Claude planned the step with its tools. After a limit reset it retries every minute for up to 6 hours. Several waiting windows take turns.
 - **Keep the cache warm** sends `[keep-alive] Reply only with OK and do nothing else.` shortly before the prompt cache of a large conversation (100k tokens by default) expires. Each ping reads the whole context and adds two messages. It stops after `keepCacheWarmPings` pings (2) until you send a prompt, and is skipped while Claude works or a limit is used up.

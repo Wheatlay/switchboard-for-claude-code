@@ -225,6 +225,28 @@ test('wake: a waiting conversation gets the message, one line each, scripts neve
   } finally { s.stop(); }
 });
 
+test('wake: the hook moves itself to the background before it waits', () => {
+  // Without this line a hook that Claude Code runs in the foreground holds up the conversation.
+  const line = wake.COMMAND.match(/echo '([^']+)'; m=/)[1];
+  const j = JSON.parse(line);
+  assert.strictEqual(j.async, true);
+  assert.ok(j.asyncTimeout > 86400e3 && j.asyncTimeout < 2 ** 31);
+  assert.ok(wake.COMMAND.indexOf('echo') < wake.COMMAND.indexOf('curl'));
+});
+
+test('agents: working agents and background commands hold a conversation', () => {
+  const { AgentTracker } = require('../lib/agents');
+  const tr = new AgentTracker();
+  const at = new Date().toISOString();
+  const user = (content, extra) => ({ type: 'user', sessionId: 's', timestamp: at, message: { role: 'user', content }, ...extra });
+  for (const id of ['b1', 'b2', 'b3']) tr.note(user([{ type: 'tool_result' }], { toolUseResult: { backgroundTaskId: id } }));
+  tr.note(user([{ type: 'text', text: 'go' }], { isSidechain: true, agentId: 'a1' }));
+  assert.deepStrictEqual([tr.heldBy('s'), tr.heldBy('other')], [4, 0]);
+  tr.note(user('<task-notification>\n<task-id>b1</task-id>\n<status>completed</status></task-notification>'));
+  tr.note({ type: 'assistant', sessionId: 's', timestamp: at, message: { content: [{ type: 'tool_use', name: 'TaskStop', input: { task_id: 'b2' } }] } });
+  assert.strictEqual(tr.heldBy('s'), 2);
+});
+
 test('wake: only a process this one started counts as its own', async () => {
   const child = spawn(process.execPath, ['-e', "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},20000)']);console.log(c.pid);setTimeout(()=>{},20000)"]);
   const grandchild = await new Promise((r) => child.stdout.once('data', (d) => r(String(d).trim())));
