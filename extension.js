@@ -267,6 +267,13 @@ async function doSelectAccount(account, reason, { reload = true, resume = '', no
   const msg = reason
     ? t('Claude Code account: {0} ({1}).', account.name, reason)
     : t('Claude Code account: {0}.', account.name);
+  if (reload && prev.id !== account.id && cfg('reloadBehavior') === 'always') {
+    switching = true;
+    const why = await quickSwitch().catch((e) => e?.message || String(e));
+    switching = false;
+    if (!why) return;
+    log.info(`Reloading the window: ${why}`);
+  }
   if (reload) return maybeReload(msg);
   const reloadBtn = t('Reload');
   const pick = await vscode.window.showInformationMessage(
@@ -323,6 +330,69 @@ async function compactBeforeSwitch(from, to, resume, goesOn) {
   else if (res.cancelled) log.info('Compact before the switch: cancelled, switching without it');
   else log.info(`Compacted on ${by.name} in ${Math.round((Date.now() - started) / 1e3)} s: ${res.pre} → ${res.post} tokens`);
   return res.pre ? res : null;
+}
+
+// A switch without reloading the window. Claude Code reads the account whenever it starts a conversation, so it
+// is enough to close the open ones and to let it open them again: a new process, on the new account.
+// Returns '' when done, or why the window has to reload instead.
+const claudeTabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((x) => /claudeVSCodePanel$/.test(x.input?.viewType || ''));
+const MAX_QUICK_TABS = 8; // Claude Code remembers only so many closed conversations
+async function quickSwitch() {
+  if (!continuesAcrossAccounts()) return 'conversations stay with their account';
+  if ([...sessions.values()].some((s) => !s.done && Date.now() - s.at < 10 * 60e3)) return 'Claude is in the middle of a turn';
+  const started = Date.now();
+  const tabs = claudeTabs();
+  if (tabs.length > MAX_QUICK_TABS) return `${tabs.length} conversations are open`;
+  if (tabs.some((x) => x.isDirty)) return 'a conversation tab has unsaved input';
+  const before = await wake.ownClaudes();
+  if (!before) return 'the running conversations could not be listed';
+  if (!tabs.length && before.length) return 'a conversation is open in the side bar';
+  // The last one closed is reopened first. The one in front goes first, to be back last and in front again.
+  const front = tabs.find((x) => x.isActive && x.group.isActive) || tabs.find((x) => x.isActive);
+  const isNew = (x) => /^(Claude Code|New Session|Untitled)$/i.test(x.label); // nothing to come back to
+  const back = tabs.filter((x) => !isNew(x)).length;
+  waiters.releaseAll(); // Claude Code quits only after its background hooks
+  for (const x of [...(front ? [front] : []), ...tabs.filter((y) => y !== front).reverse()]) await vscode.window.tabGroups.close(x, true);
+  const listed = Date.now();
+  const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
+  for (const until = Date.now() + 8000; before.some(alive) && Date.now() < until;) await sleep(100);
+  const stuck = before.some(alive);
+  const closed = Date.now(); // the side bar, or one that does not quit: it keeps the old account
+  if (!stuck) await restartWatching();
+  // Text for a conversation can only be put in while it opens.
+  const pending = ctx.workspaceState.get(K_PENDING_PROMPT);
+  const draftFirst = !stuck && pending && !pending.note && !pending.limit;
+  if (draftFirst) { await restorePendingPrompt(ctx); await tabCount(1); }
+  while (claudeTabs().length < back) {
+    const n = claudeTabs().length;
+    await vscode.commands.executeCommand('claude-vscode.reopenClosedSession');
+    if (!(await tabCount(n + 1))) return 'a conversation could not be reopened';
+  }
+  if (stuck) return 'a conversation outside the editor tabs keeps running';
+  if (tabs.length && !back && !claudeTabs().length) await vscode.commands.executeCommand('claude-vscode.editor.open');
+  log.info(`Switched without a reload in ${((Date.now() - started) / 1e3).toFixed(1)} s (${before.length} process(es) listed ${((listed - started) / 1e3).toFixed(1)}, ended ${((closed - listed) / 1e3).toFixed(1)}), ${back} conversation(s) reopened`);
+  if (!draftFirst) restorePendingPrompt(ctx).catch(showError); // not awaited: it may ask something
+  return '';
+}
+async function tabCount(n) {
+  for (let i = 0; i < 40 && claudeTabs().length < n; i++) await sleep(150);
+  return claudeTabs().length >= n;
+}
+// What a reload would start afresh: nothing is cached on the new account, and limits hit before do not count.
+async function restartWatching() {
+  if (keepWarm.timer) clearTimeout(keepWarm.timer);
+  Object.assign(keepWarm, { timer: null, pings: 0, sessionId: '', lastAt: 0, context: 0, endTurn: false, pendingSince: 0 });
+  sessions.clear();
+  waiters.releaseAll();
+  lastLimitPrompt = 0;
+  // The account may have been added, or fallen behind, since this window started.
+  for (const a of getAccounts()) if (a.mode === 'shared' && a.dir) syncMcpServers(a.dir);
+  registerTools();
+  syncFolderTrust();
+  checkSharedHealth().catch(showError); // not awaited: it may ask something
+  await startLimitWatcher(ctx);
+  refreshCurrentUsage();
+  refreshLimits({ force: true });
 }
 
 async function maybeReload(msg) {
@@ -849,7 +919,10 @@ async function cmdShowArtifacts() {
 
 let lastLimitPrompt = 0;
 
+let limitWatch = null;
 async function startLimitWatcher(context) {
+  limitWatch?.dispose();
+  limitWatch = null;
   const folder = folderPath();
   if (!folder) return;
   const account = selectedAccount();
@@ -910,7 +983,9 @@ async function startLimitWatcher(context) {
   };
   armResetReminder();
   const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(base), pattern));
-  context.subscriptions.push(watcher, watcher.onDidChange(onFile), watcher.onDidCreate(onFile));
+  const parts = [watcher, watcher.onDidChange(onFile), watcher.onDidCreate(onFile)];
+  limitWatch = { dispose: () => parts.forEach((x) => x.dispose()) };
+  context.subscriptions.push(limitWatch);
 }
 
 // Claude Code did not send the message: the conversation was started on another account.
@@ -1280,6 +1355,8 @@ const agents = new AgentTracker(); // subagents of this folder's conversations
 
 function noteCacheActivity(o, file) {
   agents.note(o, file);
+  // An error, such as a used-up limit, ends the turn.
+  if (o?.isApiErrorMessage && !o.isSidechain && o.sessionId) sessions.set(o.sessionId, { at: Date.now(), done: true });
   // Subagents have contexts and turns of their own; error entries carry zeros.
   if (o?.isSidechain || o?.isApiErrorMessage) return;
   if (o?.subtype === 'compact_boundary') {
@@ -1624,7 +1701,7 @@ function startTools() {
     handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, compact_conversation: toolCompact, limit_notice: toolNotice },
     onAddress: (url) => { const again = !!toolsUrl; toolsUrl = url; if (again) applyEnv(selectedAccount()); },
     onWait: async (session, res, pid) => {
-      if (wakeOn() && await wake.startedHere(pid) && !res.destroyed) waiters.add(session, res); else res.end();
+      if (wakeOn() && await wake.startedHere(pid) && !res.destroyed) { waiters.add(session, res); log.debug(`Session ${session} takes messages without typing`); } else res.end();
     },
     log: (m) => log.warn(m),
   });

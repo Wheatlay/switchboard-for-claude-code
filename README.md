@@ -30,7 +30,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
    - **Shared**: reuses your settings, `CLAUDE.md`, agents, skills and plugins and keeps its own login.
    - **Isolated**: everything separate.
 3. Choose **Log in**. A terminal opens and runs `claude auth login` for that account (with the CLI bundled in the Claude Code extension when `claude` is not on PATH).
-4. Switch any time from the status bar. The window reloads so Claude Code picks up the change.
+4. Switch any time from the status bar. With shared history, your conversations reopen on the new account within seconds; otherwise the window reloads.
 
 > Run `/status` in the Claude Code panel to confirm which account is active.
 
@@ -91,7 +91,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. Skipped when its prompt cache has expired, unless the switch itself continues the conversation. |
 | `claudeAccounts.historyItems` | projects, history.jsonl… | What counts as history. |
 | `claudeAccounts.autoApplyRepoDefault` | `true` | Apply the repository's account when it opens. |
-| `claudeAccounts.reloadBehavior` | `always` | Reload after switching: `ask`, `always` or `never`. A reload closes the open Claude Code conversation and terminals. |
+| `claudeAccounts.reloadBehavior` | `always` | Reload after switching: `ask`, `always` or `never`. With shared history, `always` only reopens the conversations, without a reload, unless Claude is in the middle of a turn or a conversation is open in the side bar. |
 | `claudeAccounts.planLimits` | `true` | Show the 5-hour and 7-day plan limits. |
 | `claudeAccounts.applyToTerminal` | `true` | Use the account in integrated terminals too. |
 | `claudeAccounts.loginCommand` | `claude auth login` | Command used to log in. |
