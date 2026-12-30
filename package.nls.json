@@ -76,5 +76,6 @@
   "cfg.experimental.keepCacheWarmMinContext": "For `#claudeAccounts.experimental.keepCacheWarm#`: smallest conversation to ping, in tokens.",
   "cfg.experimental.afterTyping": "For `#claudeAccounts.experimental.autoContinue#` and `#claudeAccounts.experimental.keepCacheWarm#`: what comes back if typing ended the screen saver. `screenOff` turns the screen off (good for OLED).",
   "cfg.experimental.preventSleep": "Keep the computer awake while one of the two options above is waiting to type. The screen still turns off.",
-  "cfg.experimental.keepCacheWarmIdleSeconds": "For `#claudeAccounts.experimental.keepCacheWarm#`: seconds without keyboard or mouse input before it pings."
+  "cfg.experimental.keepCacheWarmIdleSeconds": "For `#claudeAccounts.experimental.keepCacheWarm#`: seconds without keyboard or mouse input before it pings.",
+  "cfg.showGpt": "Also show the limits and tokens of your GPT account, if you use Codex next to Claude Code. There is no switching to it."
 }

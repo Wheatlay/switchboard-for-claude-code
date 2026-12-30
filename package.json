@@ -2,7 +2,7 @@
 	"name": "switchboard-for-claude-code",
 	"displayName": "Switchboard for Claude Code",
 	"description": "Switch Claude Code accounts per window or repository, keep the conversation going, and see every account's plan limits in the status bar. Not affiliated with Anthropic.",
-	"version": "2.7.1",
+	"version": "3.0.0",
 	"publisher": "wheatlay",
 	"author": {
 		"name": "Wheatlay"
@@ -522,6 +522,13 @@
 						"default": "claude auth login",
 						"markdownDescription": "%cfg.loginCommand%",
 						"order": 10
+					},
+					"claudeAccounts.showGpt": {
+						"scope": "application",
+						"type": "boolean",
+						"default": false,
+						"markdownDescription": "%cfg.showGpt%",
+						"order": 11
 					}
 				}
 			}

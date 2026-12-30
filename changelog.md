@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.0
+
+- Optional, for those who also use Codex: `claudeAccounts.showGpt` (off by default) shows the 5-hour and weekly limits and the tokens of its GPT account next to the Claude ones, also in `accounts_status` and the status of the subagents. A click opens Codex. The limits come from Codex's own app server; no token is touched.
+
 ## 2.7.1
 
 - Fix: token totals no longer start over or shrink. Accounts with shared history each kept a history of their own, so a new account knew only the last days; they now share one, and the separate ones (also of deleted accounts) are merged into it. A day counted again after its logs were deleted keeps the larger number, and days missed while VS Code was closed are caught up.

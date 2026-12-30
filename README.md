@@ -111,6 +111,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.experimental.preventSleep` | `false` | Experimental, Windows: keep the computer awake while something is waiting to be sent. |
 | `claudeAccounts.experimental.keepCacheWarm` | `false` | Experimental, Windows: keep the prompt cache of a large conversation warm while you are away. More options in Settings. |
 | `claudeAccounts.gravatar` | `false` | Gravatar pictures in the picker. |
+| `claudeAccounts.showGpt` | `false` | For those who also use Codex: the limits and tokens of its GPT account next to the Claude ones, also for Claude's tools. No switching to it. |
 
 <details>
 <summary><b>Rules</b></summary>
@@ -169,6 +170,7 @@ A conversation belongs to the account it was started on, and Claude Code refuses
 
 - **No telemetry.** Nothing is collected about you.
 - **Plan limits.** To read your limits, Switchboard takes the account's Claude Code login token from `.credentials.json` and asks `api.anthropic.com` for the account's usage, the same way Claude Code's `/usage` does. No tokens are used. Only if that fails does it fall back to a one-token request, whose response headers carry the limits. The login token goes only to Anthropic and is never stored or shown. Turn this off with `claudeAccounts.planLimits`.
+- **GPT** (off by default). The limits are asked from the Codex program on your machine (`codex app-server`), which uses its own login; no tokens are used. Switchboard reads only the e-mail and plan from `auth.json` and token counts from Codex's session logs.
 - **Artifact preview.** The preview server listens only on 127.0.0.1 and accepts only requests addressed to 127.0.0.1 or localhost. It serves just the folders of published artifacts, never hidden files such as `.env`.
 - **Gravatar** (off by default) sends a SHA-256 hash of the account's e-mail to gravatar.com.
 - **Tools for Claude** (off by default). A server on 127.0.0.1 with a random address per window tells Claude the names, plans and limits of your accounts, never e-mails or tokens. It is listed as `switchboard` in each account's `.claude.json`, with a hook in `settings.json` that tells Claude when the limit gets close; `off` removes both. Outside VS Code it offers nothing.

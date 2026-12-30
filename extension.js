@@ -17,6 +17,7 @@ const { fetchLimits, limitsText, limitsTable, fmtClock, project, addSample, pace
 const { compactSession, cacheExpired } = require('./lib/compact');
 const { writeAtomic, removeLink, moveFs, mergeInto } = require('./lib/files');
 const notices = require('./lib/notices');
+const codex = require('./lib/codex');
 const mcp = require('./lib/mcp');
 const { AgentTracker, memoryLow } = require('./lib/agents');
 
@@ -125,6 +126,16 @@ const getRecords = () => ctx.globalState.get(K_ACCOUNTS, []);
 const saveRecords = (list) => ctx.globalState.update(K_ACCOUNTS, list.map(({ id, dir, mode }) => ({ id, dir, mode })));
 const getAccounts = () => getRecords().map(decorate);
 const allAccounts = () => [defaultAccount(), ...getAccounts()];
+// GPT (Codex) is shown next to the Claude accounts: limits, tokens, name and color. It is not in allAccounts(),
+// because everything there may be linked to ~/.claude, or be what Claude Code runs on.
+const GPT_ID = 'openai_gpt'; // no account folder gets this name: slugs have no underscore
+const codexBin = () => codex.findCodex(vscode.extensions.getExtension('openai.chatgpt')?.extensionPath);
+function gptAccount() {
+  if (!cfg('showGpt') || !fs.existsSync(codex.authFile()) || !codexBin()) return null;
+  return decorate({ id: GPT_ID, name: 'GPT', dir: codex.codexHome(), mode: 'gpt' });
+}
+const isGpt = (a) => a?.id === GPT_ID && a.mode === 'gpt';
+const shownAccounts = () => [...allAccounts(), gptAccount()].filter(Boolean);
 const findAccount = (id) => allAccounts().find((a) => a.id === id);
 const getRepoDefaults = () => ctx.globalState.get(K_REPO_DEFAULTS, {});
 const saveRepoDefaults = (m) => ctx.globalState.update(K_REPO_DEFAULTS, m);
@@ -149,6 +160,7 @@ function modeLabel(m) {
   if (m === 'shared') return t('shared profile');
   if (m === 'isolated') return t('isolated profile');
   if (m === 'original') return t('original');
+  if (m === 'gpt') return t('Codex');
   return '?';
 }
 
@@ -601,6 +613,11 @@ function identityArgs(a) {
 }
 
 async function refreshIdentity(a) {
+  if (isGpt(a)) {
+    const data = codex.readCodexIdentity(a.dir);
+    identityCache.set(a.id, { key: '', data });
+    return data;
+  }
   const { dir, legacy } = identityArgs(a);
   const key = await mtimeKey(identityFiles(dir, legacy));
   const cached = identityCache.get(a.id);
@@ -611,8 +628,8 @@ async function refreshIdentity(a) {
 }
 
 async function refreshAllIdentities() {
-  await Promise.all(allAccounts().map((a) => refreshIdentity(a).catch(() => null)));
-  if (cfg('gravatar')) await Promise.all(allAccounts().map((a) => ensureGravatar(a).catch(() => null)));
+  await Promise.all(shownAccounts().map((a) => refreshIdentity(a).catch(() => null)));
+  if (cfg('gravatar')) await Promise.all(shownAccounts().map((a) => ensureGravatar(a).catch(() => null)));
   updateStatus();
 }
 
@@ -680,6 +697,7 @@ const projectsDirOf = (a) => path.join(configDirOf(a), 'projects');
 const historyFile = () => path.join(ctx.globalStorageUri.fsPath, 'usage-history.json');
 
 async function computeUsage(a) {
+  if (isGpt(a)) return updateHistory(historyFile(), path.join(a.dir, 'sessions'), Date.now(), codex.summarizeCodex);
   return updateHistory(historyFile(), projectsDirOf(a));
 }
 
@@ -1649,13 +1667,24 @@ async function toolStatus() {
     };
   });
   const best = autoSwitchTarget(toolAccounts().filter((a) => a.id !== cur.id && identityOf(a)?.loggedIn !== false && limitsCache.get(a.id)?.data));
+  const gpt = gptForTools(), g = gpt && usedBy(gpt);
   return {
-    accounts, most_left_elsewhere: best?.name || null,
+    accounts, ...(gpt ? { gpt: {
+      name: gpt.name, ...(identityOf(gpt)?.plan ? { plan: identityOf(gpt).plan } : {}),
+      ...(g ? { five_hour: win(gpt, g, 5), week: win(gpt, g, 7) } : { limits: 'unknown' }), use: 'separate limits, for work given to the Codex CLI; switch_account cannot move to it',
+    } } : {}), most_left_elsewhere: best?.name || null,
     switching: toolsMode() === 'auto' ? 'allowed without asking the user' : 'the user is asked first',
     ...(keepWarm.context ? { conversation_tokens: keepWarm.context } : {}),
     ...agentsStatus(),
     ...(plannedSwitch ? { switch_planned_to: plannedSwitch.account.name } : {}),
   };
+}
+
+// GPT, when Claude may know about it (claudeToolsAccounts names the accounts it sees).
+function gptForTools() {
+  const only = (cfg('claudeToolsAccounts') || []).map((s) => String(s).toLowerCase());
+  const a = gptAccount();
+  return a && (!only.length || only.includes(a.name.toLowerCase()) || only.includes('gpt')) ? a : null;
 }
 
 const roomiest = () => {
@@ -1688,7 +1717,9 @@ function agentsDigest(session) {
   if (!text) return '';
   lastDigest.set(session, Date.now());
   const cur = selectedAccount(), u = usedBy(cur);
-  return (u ? notices.burnLine(cur.name, u, burn(samples.get(cur.id), u), paceFullAt(cur, 5), paceFullAt(cur, 7)) + ' ' : '') + [text, memoryLow()].filter(Boolean).join('\n');
+  const line = (a, x) => (x ? notices.burnLine(a.name, x, burn(samples.get(a.id), x), paceFullAt(a, 5), paceFullAt(a, 7)) + '\n' : '');
+  const gpt = gptForTools();
+  return line(cur, u) + (gpt ? line(gpt, usedBy(gpt)) : '') + [text, memoryLow()].filter(Boolean).join('\n');
 }
 async function toolNotice({ session, agent }) {
   if (agent || !session || plannedSwitch) return {}; // a subagent cannot act on it
@@ -1985,7 +2016,7 @@ function updateStatus() {
 
 function renderAccountItems() {
   const cur = selectedAccount();
-  const accounts = allAccounts();
+  const accounts = shownAccounts();
   for (const items of [accountItems, limitItems, sepItems]) {
     for (const [id, item] of items) {
       if (!accounts.some((a) => a.id === id)) { item.dispose(); items.delete(id); }
@@ -2047,7 +2078,7 @@ function renderAccountItems() {
       md.appendMarkdown(`$(warning) ${error}${data ? ' (' + t('numbers may be stale') + ')' : ''}\n\n`);
     }
     if (isCur) md.appendMarkdown(statusLines.map((l) => l.replace(/([\\`*_[\]<>|])/g, '\\$1')).join('  \n') + '\n\n');
-    if (!loggedOut) md.appendMarkdown(isCur ? t('Click for account menu') : t('Click to switch and reload'));
+    if (!loggedOut) md.appendMarkdown(isCur ? t('Click for account menu') : isGpt(a) ? t('Click to open Codex') : t('Click to switch and reload'));
     item.tooltip = md;
     item.command = { command: 'claudeAccounts.clickAccount', title: '', arguments: [a.id] };
     item.show();
@@ -2067,6 +2098,7 @@ function renderAccountItems() {
 // Every window polls, so results go through a file shared by all windows: a window that
 // finds fresh numbers there uses them instead of sending its own requests.
 const LIMITS_TTL = 50e3; // a bit under the 1-minute interval
+const GPT_LIMITS_TTL = 170e3;
 const limitsFile = () => path.join(ctx.globalStorageUri.fsPath, 'limits.json');
 
 // Claude Code ends a login up to 3 days before the date it stores, so the day to go by is earlier.
@@ -2112,19 +2144,21 @@ async function refreshLimits({ force = false } = {}) {
   limitsRunning = true;
   try {
     const shared = readSharedLimits();
-    await Promise.all(allAccounts().map(async (a) => {
+    await Promise.all(shownAccounts().map(async (a) => {
       const dir = configDirOf(a);
       const s = shared[dir];
       // A stale entry is not reused: the token may have been renewed since (e.g. right after a switch),
       // and checking an expired one is local, without a request.
-      if (!force && s && !s.entry?.stale && Date.now() - s.at < LIMITS_TTL) {
+      // Asking Codex starts a program for a second, so less often, and never twice in a row.
+      const fresh = isGpt(a) ? (force ? 20e3 : GPT_LIMITS_TTL) : force ? 0 : LIMITS_TTL;
+      if (s && !s.entry?.stale && Date.now() - s.at < fresh) {
         limitsCache.set(a.id, s.entry);
         samples.set(a.id, s.samples);
         return;
       }
       let entry;
       try {
-        entry = { data: await fetchLimits(dir) };
+        entry = { data: isGpt(a) ? await codex.fetchCodexLimits(codexBin(), { home: dir }) : await fetchLimits(dir) };
       } catch (e) {
         // Logged out: drop the numbers. Expired token (account not in use): keep the last
         // numbers as a quiet "stale". Anything else: keep them, with a warning.
@@ -2161,8 +2195,8 @@ function onCredsChange(cur, prev) {
   credsTimer = setTimeout(() => refreshLimits({ force: true }), 2000); // a burst of writes, one refresh
 }
 function watchCredentials() {
-  for (const a of allAccounts()) {
-    const f = path.join(configDirOf(a), '.credentials.json');
+  for (const a of shownAccounts()) {
+    const f = isGpt(a) ? codex.authFile(a.dir) : path.join(configDirOf(a), '.credentials.json');
     if (watchedCreds.has(f)) continue;
     watchedCreds.add(f);
     fs.watchFile(f, { interval: 5000, persistent: false }, onCredsChange);
@@ -2174,7 +2208,26 @@ function unwatchCredentials() {
   clearTimeout(credsTimer);
 }
 
+async function openCodex() {
+  if (vscode.extensions.getExtension('openai.chatgpt')) return vscode.commands.executeCommand('chatgpt.openSidebar');
+  const term = vscode.window.createTerminal({ name: 'Codex' });
+  term.show();
+  term.sendText(codexCommand(''));
+}
+const codexCommand = (args) => {
+  const powershell = /^(pwsh|powershell)/.test(path.basename(vscode.env.shell || '').toLowerCase());
+  return `${powershell ? '& ' : ''}"${codexBin()}" ${args}`.trim();
+};
+// `login` or `logout` with Codex's own CLI; closing the terminal refreshes the numbers.
+function codexLogin(args = 'login') {
+  const term = vscode.window.createTerminal({ name: `Codex ${args}` });
+  loginTerminals.add(term);
+  term.show();
+  term.sendText(codexCommand(args));
+}
+
 async function cmdClickAccount(id) {
+  if (id === GPT_ID && gptAccount()) return identityOf(gptAccount())?.loggedIn === false ? codexLogin() : openCodex();
   const a = findAccount(id);
   if (!a) return cmdSwitch();
   if (identityOf(a)?.loggedIn === false) return loginTerminal(a);
@@ -2231,7 +2284,7 @@ function pick(items, placeHolder) {
 }
 
 async function runAccountAction(action, a) {
-  if (action === 'login') return loginTerminal(a);
+  if (action === 'login') return isGpt(a) ? codexLogin() : loginTerminal(a);
   if (action === 'manage') return manageAccount(a);
 }
 
@@ -2349,7 +2402,7 @@ async function logout(a) {
 async function cmdSwitch() {
   const cur = selectedAccount();
   refreshAllIdentities().catch(() => null);
-  const items = allAccounts().map((a) => accountItem(a));
+  const items = shownAccounts().map((a) => accountItem(a));
   items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
   items.push({
     label: `${isFullAuto() ? '$(pass-filled)' : '$(circle-large-outline)'} ${t('Full auto')}`,
@@ -2365,6 +2418,7 @@ async function cmdSwitch() {
   if (r.button) return runAccountAction(r.button.action, r.item.account);
   if (r.item.more) return cmdMore();
   if (r.item.action) return vscode.commands.executeCommand(r.item.action);
+  if (isGpt(r.item.account)) return cmdClickAccount(GPT_ID);
   if (identityOf(r.item.account)?.loggedIn === false) return loginTerminal(r.item.account);
   if (r.item.account.id === cur.id) return;
   await selectAccount(r.item.account);
@@ -2451,13 +2505,27 @@ async function cmdAdd() {
 }
 
 async function cmdManage() {
-  const r = await pick(allAccounts().map((a) => accountItem(a, { buttons: false })), t('Which account?'));
+  const r = await pick(shownAccounts().map((a) => accountItem(a, { buttons: false })), t('Which account?'));
   if (r) await manageAccount(r.item.account);
 }
 
 async function manageAccount(a) {
   const loggedOut = identityOf(a)?.loggedIn === false;
   const sep = (label) => ({ label, kind: vscode.QuickPickItemKind.Separator });
+  if (isGpt(a)) {
+    const act = await vscode.window.showQuickPick([
+      { label: '$(edit) ' + t('Rename'), run: () => rename(a) },
+      { label: '$(symbol-color) ' + t('Color, icon or image'), run: () => cmdAppearance(a) },
+      sep(t('Login')),
+      { label: '$(sign-in) ' + (loggedOut ? t('Log in') : t('Log in again')), run: () => codexLogin() },
+      ...(loggedOut ? [] : [{ label: '$(sign-out) ' + t('Log out'), run: () => codexLogin('logout') }]),
+      sep(t('Configuration')),
+      { label: '$(folder-opened) ' + t('Open account folder'), run: () => vscode.env.openExternal(vscode.Uri.file(a.dir)) },
+      { label: '$(eye-closed) ' + t('Hide GPT'), description: t('turn it back on in Settings'), run: () => vscode.workspace.getConfiguration('claudeAccounts').update('showGpt', false, vscode.ConfigurationTarget.Global) },
+    ], { placeHolder: `${a.name} · ${modeLabel(a.mode)}` });
+    if (act) await act.run();
+    return;
+  }
   const own = a.id !== DEFAULT_ID;
   const actions = [
     { label: '$(edit) ' + t('Rename'), run: () => rename(a) },
@@ -2866,21 +2934,22 @@ async function cmdShowUsage() {
   qp.busy = true;
   qp.onDidHide(() => qp.dispose());
   qp.show();
-  const results = await Promise.all(targets.map(async (a) => ({ a, u: await computeUsage(a).catch(() => null) })));
+  const gpt = gptAccount();
+  const results = await Promise.all([...targets, gpt].filter(Boolean).map(async (a) => ({ a, u: await computeUsage(a).catch(() => null) })));
   const usd = (s) => '$' + s.cost.toFixed(2) + (s.unpriced ? '+' : '');
   const items = results.flatMap(({ a, u }) => {
-    const head = shared ? [] : [{ label: a.name, kind: vscode.QuickPickItemKind.Separator }];
+    const head = shared && !gpt ? [] : [{ label: shared && !isGpt(a) ? t('Claude, all accounts') : a.name, kind: vscode.QuickPickItemKind.Separator }];
     if (!u || !firstDay(u.days)) return [...head, { label: t('no data') }];
     const since = firstDay(u.days).split('-').reverse().join('.');
     const periods = [[t('Today'), daysAgo(0)], [t('7 days'), daysAgo(6)], [t('30 days'), daysAgo(29)], [t('Since {0}', since), '']];
     return [...head, ...periods.map(([label, from]) => {
       const s = sumDays(u.days, from);
-      return { label, description: t('{0} tokens · ≈ {1} at API prices', formatTokens(totalTokens(s.totals)), usd(s)) };
+      return { label, description: s.unpriced && !s.cost ? t('{0} tokens', formatTokens(totalTokens(s.totals))) : t('{0} tokens · ≈ {1} at API prices', formatTokens(totalTokens(s.totals)), usd(s)) };
     })];
   });
   qp.items = items;
   qp.busy = false;
-  qp.placeholder = shared
+  qp.placeholder = shared && !gpt
     ? t('All accounts together (history is shared), on this machine')
     : t('Tokens used on this machine');
 }
@@ -3160,6 +3229,7 @@ async function activate(context) {
       if (e.affectsConfiguration('claudeAccounts.planLimits')) { renderAccountItems(); refreshLimits({ force: true }); }
       if (e.affectsConfiguration('claudeAccounts.claudeTools')) onToolsSetting().catch(showError);
       if (e.affectsConfiguration('claudeAccounts.shareHistory')) onShareHistoryChanged();
+      if (e.affectsConfiguration('claudeAccounts.showGpt')) { refreshAllIdentities().catch(() => null); refreshLimits(); watchCredentials(); }
       if (e.affectsConfiguration('claudeAccounts.gravatar')) refreshAllIdentities().catch(() => null);
       if (e.affectsConfiguration('claudeAccounts.artifactPreview') || e.affectsConfiguration('claudeAccounts.artifactPreviewPort')) {
         stopPreview().then(startPreview).catch(() => null);
