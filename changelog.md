@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.1
+
+- Fix: a conversation whose tab you had closed was still compacted before a switch, if it was the last one used in the window. Closed conversations are now left alone, also when keeping the cache warm and when Claude planned to compact its own.
+- Fix: other things that still counted on a closed conversation. A tab closed in the middle of a turn made the next switch reload the whole window, and a planned switch wait up to 10 minutes, also for its subagents. A switch, compact or "continue" that was still waiting opened the closed conversation again to go on in it. Text typed in a new conversation was put into the closed one before it after a switch. Hooks of closed conversations kept waiting in the background for days, and one of them could swallow a message.
+- Closing the tab of a conversation that waits for a limit reset now cancels its continuation. Before, it was opened again and continued hours later. Restarting VS Code does not cancel it.
+
 ## 3.0.0
 
 - When Claude compacts its own conversation, this now runs in the background right after its turn and the conversation is reopened with the short version. Before, `/compact` had to be typed, and was dropped without a word if you were at the keyboard for 15 minutes. If you write meanwhile, it runs after that turn; while the conversation still runs agents or background commands, it waits for them.

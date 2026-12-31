@@ -16,7 +16,7 @@
   "cfg.sharedItems": "What shared-profile accounts use from `~/.claude`. Logins and `.claude.json` always stay separate.",
   "cfg.shareHistory": "All accounts use the conversation history and Claude's project memory in `~/.claude`. Changing this opens a dialog that merges or separates the existing history.",
   "cfg.continueAcrossAccounts": "Needs `#claudeAccounts.shareHistory#`. Let a conversation go on after a switch. Its earlier messages are then sent with the new account, whose organization's admins may be able to read them. Applies after a reload.",
-  "cfg.compactBeforeSwitch": "Needs `#claudeAccounts.shareHistory#` and `#claudeAccounts.reloadBehavior#` set to `always`. Compact a long conversation before a switch, so the new account has less to read. Skipped for one you left so long that its prompt cache expired.",
+  "cfg.compactBeforeSwitch": "Needs `#claudeAccounts.shareHistory#` and `#claudeAccounts.reloadBehavior#` set to `always`. Compact a long conversation before a switch, so the new account has less to read. Skipped for one you closed, or left so long that its prompt cache expired.",
   "cfg.compactBeforeSwitchMinContext": "For `#claudeAccounts.compactBeforeSwitch#`: smallest conversation to compact, in tokens.",
   "cfg.warnAtPercent": "Needs `#claudeAccounts.suggestSwitchOnLimit#`. Offer the switch early, once this much of a limit is used and another account has clearly more left. 0 = off. Not shown while `#claudeAccounts.claudeTools#` is `auto`: Claude then switches by itself.",
   "cfg.section.claudeTools": "Tools for Claude",

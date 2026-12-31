@@ -251,9 +251,11 @@ async function doSelectAccount(account, reason, { reload = true, resume = '', no
     if (!draft.trim()) draft = '';
     if (draft) log.info('Switch: carrying over the text typed in Claude Code (not sent)');
     const text = note || draft || (resume ? t('continue') : '');
+    // Text typed in a new conversation does not belong in the closed one before it.
+    const last = lastSessionId && conversationOpen(lastSessionId) ? lastSessionId : '';
     if (text) {
       await ctx.workspaceState.update(K_PENDING_PROMPT, {
-        text, sessionId: noteSession || resume || lastSessionId, at: Date.now(), from: prev.name,
+        text, sessionId: noteSession || resume || last, at: Date.now(), from: prev.name,
         limit: !!resume, note: !!note, draft: note ? draft : '',
       });
     }
@@ -304,6 +306,21 @@ function noCompactReason(resume = '', goesOn = false) {
   if (!resume && !goesOn && cacheExpired(keepWarm)) return `its prompt cache has expired (last used ${Math.round((Date.now() - keepWarm.lastAt) / 60e3)} min ago)`;
   return '';
 }
+// Whether a conversation is still open. Closing its tab leaves no trace in the logs that `sessions`, `keepWarm`,
+// `lastSessionId` and `agents` are filled from, so ask here before acting on one of them. True when it cannot be told.
+function conversationOpen(sessionId) {
+  const live = wake.liveSessions(allAccounts().map((a) => a.dir || ORIGINAL_ENV || homeClaudeDir()));
+  return !live || live.has(sessionId) || alive(waiterPids.get(sessionId));
+}
+// Turns, agents and hooks of closed conversations: they ended, but nothing in the logs says so.
+function forgetClosed() {
+  waiters.releaseDead();
+  for (const id of new Set([...sessions.keys(), ...agents.sessions()])) {
+    if (conversationOpen(id)) continue;
+    sessions.delete(id);
+    agents.end(id);
+  }
+}
 const compactMinContext = () => Math.max(0, Number(cfg('compactBeforeSwitchMinContext') ?? 100000) || 0);
 
 // A shorter conversation makes the first answer on the new account cheap: that account has nothing cached.
@@ -311,6 +328,8 @@ const compactMinContext = () => Math.max(0, Number(cfg('compactBeforeSwitchMinCo
 async function compactBeforeSwitch(from, to, resume, goesOn) {
   const why = noCompactReason(resume, goesOn);
   if (why) { log.info(`Compact before the switch: skipped, ${why}`); return null; }
+  // One the switch continues by itself is opened again for that.
+  if (!resume && !goesOn && !conversationOpen(keepWarm.sessionId)) { log.info('Compact before the switch: skipped, the conversation is closed'); return null; }
   const full = (a) => {
     const d = limitsCache.get(a.id)?.data;
     const u = d && project(d);
@@ -340,10 +359,12 @@ async function compactBeforeSwitch(from, to, resume, goesOn) {
 // A switch without reloading the window. Claude Code reads the account whenever it starts a conversation, so it
 // is enough to close the open ones and to let it open them again: a new process, on the new account.
 // Returns '' when done, or why the window has to reload instead.
-const claudeTabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((x) => /claudeVSCodePanel$/.test(x.input?.viewType || ''));
+const isClaudeTab = (x) => /claudeVSCodePanel$/.test(x.input?.viewType || '');
+const claudeTabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(isClaudeTab);
 const MAX_QUICK_TABS = 8; // Claude Code remembers only so many closed conversations
 async function quickSwitch() {
   if (!continuesAcrossAccounts()) return 'conversations stay with their account';
+  forgetClosed();
   if ([...sessions.values()].some((s) => !s.done && Date.now() - s.at < 10 * 60e3)) return 'Claude is in the middle of a turn';
   const started = Date.now();
   const tabs = claudeTabs();
@@ -367,7 +388,8 @@ async function quickSwitch() {
   const pending = ctx.workspaceState.get(K_PENDING_PROMPT);
   const draftFirst = !stuck && pending && !pending.note && !pending.limit;
   if (draftFirst) { await restorePendingPrompt(ctx); await tabCount(1); }
-  while (claudeTabs().length < back) {
+  const want = back + (draftFirst && !pending.sessionId ? 1 : 0); // the text got a new conversation of its own
+  while (claudeTabs().length < want) {
     const n = claudeTabs().length;
     await vscode.commands.executeCommand('claude-vscode.reopenClosedSession');
     if (!(await tabCount(n + 1))) return 'a conversation could not be reopened';
@@ -387,6 +409,7 @@ async function restartWatching() {
   if (keepWarm.timer) clearTimeout(keepWarm.timer);
   Object.assign(keepWarm, { timer: null, pings: 0, sessionId: '', lastAt: 0, context: 0, endTurn: false, pendingSince: 0 });
   sessions.clear();
+  reminderSeen = ''; // being reopened, not closed by the user
   agents.commands.clear(); // they ended with their conversations
   plannedCompact = null;
   stopTypingCompact();
@@ -1111,6 +1134,7 @@ function armResetReminder() {
   if (resetTimer) clearTimeout(resetTimer);
   const r = ctx.workspaceState.get(K_RESET_REMINDER);
   if (!r) return;
+  dropClosedReminder().catch(showError); // notes that the conversation is open now
   const delay = Math.max(0, r.resetAt + 60e3 - Date.now()); // a minute of slack after the reset
   resetTimer = setTimeout(() => fireResetReminder().catch(() => null), Math.min(delay, 2 ** 31 - 1));
 }
@@ -1411,6 +1435,7 @@ async function keepWarmTick() {
     : ctx.workspaceState.get(K_RESET_REMINDER) || currentExhausted() ? 'waiting for a usage limit'
     : '';
   if (why) { log.info(`Keep cache warm: skipped, ${why}`); return; }
+  if (!conversationOpen(keepWarm.sessionId)) { log.info('Keep cache warm: skipped, the conversation is closed'); return; }
   // The user must be away: no input for the set idle time. Then the same typing path as auto-continue.
   // Armed before sending: the ping often lands in the conversation before autoContinue returns.
   keepWarm.pendingSince = Date.now();
@@ -1448,10 +1473,16 @@ function startAutoContinue(sessionId, { forMs = RETRY_FOR_MS, text = t('continue
   const run = { cancelled: false, sent: false, pending: null };
   autoContinueRun = run;
   const until = Date.now() + forMs;
-  let logged = false;
+  let logged = false, seen = false;
   const tick = async () => {
     autoContinueTimer = null;
     if (run.cancelled) return;
+    // Typing would open it again. Not open yet is fine: a switch or a reset may come before it is.
+    if (sessionId && !switching) {
+      const open = conversationOpen(sessionId);
+      if (seen && !open) { log.info('Auto-continue: stopped, the conversation was closed'); if (autoContinueRun === run) autoContinueRun = null; return; }
+      seen ||= open;
+    }
     if (!logged) { logged = true; log.info(`Auto-continue: sending as soon as the conversation takes it, else typing once keyboard and mouse are idle for ${Math.round(autoContinueIdleMs() / 1e3)} s, checking every minute`); }
     run.pending = autoContinue(sessionId, { text, then, waitMs, cancelled: () => run.cancelled }).catch((e) => { log.warn('Auto-continue:', e?.message || e); return 'busy'; });
     const res = await run.pending;
@@ -1519,10 +1550,31 @@ function checkResetReminderDue() {
   if (r && Date.now() >= r.resetAt + 60e3) fireResetReminder().catch(() => null);
 }
 
+// Closing the tab of the conversation that waits for a reset means it should not go on. Only one seen open here
+// counts, and only after a tab was closed: after a restart of VS Code its process may just not run yet.
+let reminderSeen = ''; // the waiting conversation, once it was seen open
+let claudeTabClosedAt = 0;
+async function dropClosedReminder() {
+  const r = ctx.workspaceState.get(K_RESET_REMINDER);
+  if (!r?.sessionId || switching || compacting) return;
+  if (conversationOpen(r.sessionId)) { reminderSeen = r.sessionId; return; }
+  if (reminderSeen !== r.sessionId || Date.now() - claudeTabClosedAt > 5 * 60e3) return;
+  log.info('Limit reset: the waiting conversation was closed, it will not be continued');
+  // The rest stays: with autoSwitchOnLimit the window still moves to the account that is free first.
+  await ctx.workspaceState.update(K_RESET_REMINDER, { ...r, sessionId: '', note: '' });
+  updatePlanItem();
+}
+function onTabsChanged(e) {
+  if (switching || compacting || !e.closed.some(isClaudeTab)) return; // our own closing and reopening
+  claudeTabClosedAt = Date.now();
+  setTimeout(() => dropClosedReminder().catch(showError), 5e3); // its process needs a moment to end
+}
+
 let reminderFiring = false;
 async function fireResetReminder() {
   if (reminderFiring) return;
   reminderFiring = true;
+  await dropClosedReminder().catch((e) => log.warn('Limit reset:', e?.message || e));
   if (resetTimer) clearTimeout(resetTimer);
   const r = ctx.workspaceState.get(K_RESET_REMINDER);
   await ctx.workspaceState.update(K_RESET_REMINDER, undefined);
@@ -1609,7 +1661,7 @@ async function checkNearLimit() {
   await ctx.workspaceState.update(K_NEAR_LIMIT, key);
   log.info(`Near the limit: ${cur.name} at ${w.pct}% (${w.label}), offering ${target.name}`);
   const go = notices.switchButton(target.name, tu);
-  const compacts = !noCompactReason() && w.pct < NEARLY_FULL;
+  const compacts = !noCompactReason() && w.pct < NEARLY_FULL && conversationOpen(keepWarm.sessionId);
   const pick = await vscode.window.showInformationMessage(notices.nearLimit(cur.name, u, { compacts }), go);
   if (pick === go) await selectAccount(target, t('close to the usage limit'));
 }
@@ -1649,6 +1701,8 @@ async function onLimitReached(account, interrupted) {
   if (!others.length) return;
   await refreshLimits({ force: true }); // the numbers can be a minute old, from before the hit
   const usage = (a) => { const d = limitsCache.get(a.id)?.data; return d ? project(d) : null; };
+  // Asked when the switch happens: a notification can be answered long after the tab was closed.
+  const resume = () => (interrupted && conversationOpen(interrupted) ? interrupted : '');
   const target = cfg('autoSwitchOnLimit') && autoSwitchTarget(others);
   if (target) {
     // Back in a few minutes: the reset reminder continues the conversation here, cheaper than a switch.
@@ -1656,10 +1710,10 @@ async function onLimitReached(account, interrupted) {
     if (interrupted && notices.resetSoon(back) && cfg('remindOnLimitReset') && cfg('experimental.autoContinue') && process.platform === 'win32') {
       log.info(`Limit of ${account.name} used up, but it resets in ${notices.fmtLeft(back)}: waiting instead of switching to ${target.name}`);
       vscode.window.showInformationMessage(t('{0} is used up until {1}. The conversation continues then.', account.name, notices.fmtWhen(back)), notices.switchButton(target.name, usage(target)))
-        .then((b) => b && selectAccount(target, t('usage limit reached'), { resume: interrupted }));
+        .then((b) => b && selectAccount(target, t('usage limit reached'), { resume: resume() }));
       return;
     }
-    return selectAccount(target, t('usage limit reached, switched automatically'), { resume: interrupted });
+    return selectAccount(target, t('usage limit reached, switched automatically'), { resume: resume() });
   }
   // Every other account is used up too (an account without numbers would have been a target):
   // offering a switch would only move to another used-up account. Say when the first one frees up;
@@ -1682,7 +1736,7 @@ async function onLimitReached(account, interrupted) {
   const tip = cfg('shareHistory') ? '' : ' ' + t('Shared history would let the other account continue this conversation.');
   const pick = await vscode.window.showWarningMessage(notices.limitHit(account.name, usage(account)) + tip, ...buttons);
   if (!pick) return;
-  if (pick.account) return selectAccount(pick.account, t('usage limit reached'), { resume: interrupted });
+  if (pick.account) return selectAccount(pick.account, t('usage limit reached'), { resume: resume() });
   return cmdSwitch();
 }
 
@@ -1712,7 +1766,7 @@ function startTools() {
     handlers: { accounts_status: toolStatus, switch_account: toolSwitch, continue_after_reset: toolContinueLater, compact_conversation: toolCompact, limit_notice: toolNotice },
     onAddress: (url) => { const again = !!toolsUrl; toolsUrl = url; if (again) applyEnv(selectedAccount()); },
     onWait: async (session, res, pid) => {
-      if (wakeOn() && await wake.startedHere(pid) && !res.destroyed) { waiters.add(session, res); waiterPids.set(session, pid); log.debug(`Session ${session} takes messages without typing`); } else res.end();
+      if (wakeOn() && await wake.startedHere(pid) && !res.destroyed) { waiters.add(session, res, pid); waiterPids.set(session, pid); log.debug(`Session ${session} takes messages without typing`); } else res.end();
     },
     log: (m) => log.warn(m),
   });
@@ -1775,6 +1829,7 @@ function agentsStatus() {
 
 async function toolStatus() {
   await refreshLimits();
+  forgetClosed();
   const cur = selectedAccount();
   const now = Date.now();
   const win = (a, u, k) => {
@@ -1941,6 +1996,13 @@ function runPlannedCompact() {
   const p = plannedCompact;
   if (!p || switching || compacting) return;
   p.sessionId ||= toolCaller || lastSessionId;
+  // Compacting would open a conversation again that the user has closed.
+  if (p.sessionId && !conversationOpen(p.sessionId)) {
+    stopTypingCompact();
+    plannedCompact = null;
+    log.info('Compact: dropped, the conversation is closed');
+    return updatePlanItem();
+  }
   if (!sessions.get(p.sessionId)?.done) return stopTypingCompact(); // the user went on: after this turn then
   // In the background it means a new process for the conversation, which would end what it still runs.
   const held = agents.heldBy(p.sessionId);
@@ -2003,7 +2065,7 @@ async function reopenSession(sessionId) {
   return before.some(alive) ? 'its old process keeps running' : '';
 }
 const waiterPids = new Map(); // conversation -> its Claude Code process
-const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
+const { alive } = wake;
 
 // The way that is left while the conversation still runs something: typed once the user is idle.
 function typeCompact(p) {
@@ -2115,7 +2177,7 @@ async function toolSwitch({ account, reason, continue_with: next }) {
   const since = Date.now() - Math.max(lastToolSwitch, ctx.workspaceState.get(K_TOOL_SWITCH) || 0);
   if (toolsMode() === 'auto' && since < TOOL_SWITCH_PAUSE && !currentExhausted() && !urgentNow().length) return { error: `You switched ${Math.round(since / 60e3)} min ago. Stay on ${cur.name} for now.` };
 
-  const plan = { account: target, reason: mcp.forNotice(reason), note: mcp.plain(`[Switchboard] You switched from ${cur.name} to ${target.name}. Your note for going on: ${next}`, 3000), at: Date.now() };
+  const plan = { account: target, reason: mcp.forNotice(reason), note: mcp.plain(`[Switchboard] You switched from ${cur.name} to ${target.name}. Your note for going on: ${next}`, 3000), at: Date.now(), byUser: toolsMode() !== 'auto' };
   const accept = () => {
     plan.at = Date.now();
     plannedSwitch = plan;
@@ -2155,6 +2217,14 @@ function runPlannedSwitch() {
   const p = plannedSwitch;
   if (!p || switching || compacting) return;
   if (Date.now() - p.at > 60 * 60e3) { plannedSwitch = null; updatePlanItem(); log.info('Planned switch dropped after an hour'); return; }
+  forgetClosed();
+  const caller = toolCaller || lastSessionId;
+  if (caller && p.note && !conversationOpen(caller)) {
+    // The note would open it again and let it go on. A switch the user agreed to still happens, without it.
+    log.info(`Planned switch${p.byUser ? ': its note is dropped' : ' dropped'}, the conversation is closed`);
+    if (!p.byUser) { plannedSwitch = null; return updatePlanItem(); }
+    p.note = '';
+  }
   const busy = [...sessions.values()].some((s) => !s.done && Date.now() - s.at < 10 * 60e3);
   if (busy) return;
   // The reload ends subagents. Not worth waiting for once the limit is about to stop them anyway.
@@ -3442,6 +3512,7 @@ async function activate(context) {
       currentRepo = await detectRepo();
       updateStatus();
     }),
+    vscode.window.tabGroups.onDidChangeTabs(onTabsChanged),
     vscode.window.onDidCloseTerminal((term) => {
       if (loginTerminals.delete(term)) {
         refreshAllIdentities().catch(() => null);
@@ -3477,7 +3548,7 @@ async function activate(context) {
   refreshLimits();
   watchCredentials();
   startPreview().catch(() => null);
-  const limitsTimer = setInterval(() => { watchCredentials(); refreshLimits(); checkResetReminderDue(); runPlannedSwitch(); checkLogins().catch(() => null); }, 60e3); // also picks up new accounts
+  const limitsTimer = setInterval(() => { watchCredentials(); refreshLimits(); dropClosedReminder().catch(() => null); checkResetReminderDue(); forgetClosed(); runPlannedSwitch(); checkLogins().catch(() => null); }, 60e3); // also picks up new accounts
   const countdownTimer = setInterval(renderAccountItems, 30e3); // keeps reset countdowns current, no requests
   let readingTrees = false;
   const treesTimer = setInterval(async () => {

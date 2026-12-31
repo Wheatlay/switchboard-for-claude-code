@@ -53,7 +53,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 **Same conversation, another account** (with [shared history](#settings) on)
 - A conversation started on one account goes on after a switch, where Claude Code by itself would refuse it
 - Conversations of 100k tokens or more are compacted first, so the new account does not have to read all of it again. One you left so long that its prompt cache expired is not: that would cost a full read of a conversation you may be done with
-- When a limit resets, Switchboard offers to continue the interrupted conversation. On Windows it can do that by itself (experimental).
+- When a limit resets, Switchboard offers to continue the interrupted conversation. On Windows it can do that by itself (experimental). Closing its tab cancels that
 
 **Full auto** (off by default)
 - One switch in the account menu: Claude watches the limits, changes accounts and goes on where it stopped. It turns on shared history, the tools below (`auto`), `autoSwitchOnLimit` and, on Windows, `experimental.autoContinue`, after telling you what that means.
@@ -88,7 +88,7 @@ Switch accounts per window or per repository, and see each account's 5-hour and 
 | `claudeAccounts.sharedItems` | settings, CLAUDE.md, agents… | What shared-profile accounts reuse from `~/.claude`. |
 | `claudeAccounts.shareHistory` | `false` | Shared conversation history and project memory. Change it with the **Share history** command so existing history is merged. |
 | `claudeAccounts.continueAcrossAccounts` | `true` | With shared history, a conversation goes on after a switch instead of being refused by Claude Code. Its earlier messages are then sent with the new account. |
-| `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. Skipped when its prompt cache has expired, unless the switch itself continues the conversation. |
+| `claudeAccounts.compactBeforeSwitch` | `true` | Compact a long conversation (from `compactBeforeSwitchMinContext`, 100k tokens) before switching. Skipped when it is closed or its prompt cache has expired, unless the switch itself continues the conversation. |
 | `claudeAccounts.historyItems` | projects, history.jsonl… | What counts as history. |
 | `claudeAccounts.autoApplyRepoDefault` | `true` | Apply the repository's account when it opens. |
 | `claudeAccounts.reloadBehavior` | `always` | Reload after switching: `ask`, `always` or `never`. With shared history, `always` only reopens the conversations, without a reload, unless Claude is in the middle of a turn or a conversation is open in the side bar. |

@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { startMcpServer, registerIn, registerHook, registerWake, serverEntry, plain, forNotice } = require('../lib/mcp');
 const wake = require('../lib/wake');
 const { addSample, pace, fullAt, urgent } = require('../lib/limits');
@@ -223,6 +223,46 @@ test('wake: a waiting conversation gets the message, one line each, scripts neve
     assert.deepStrictEqual(await last, [0, '']);
     assert.strictEqual((await fetch(url.slice(0, -1) + 'x/wait', { method: 'POST', body: '{}' })).status, 403);
   } finally { s.stop(); }
+});
+
+test('wake: only conversations with a running process count as open', () => {
+  const dirs = ['a', 'b'].map((n) => fs.mkdtempSync(path.join(os.tmpdir(), `switchboard-${n}-`)));
+  const write = (dir, pid, o) => fs.writeFileSync(path.join(dir, 'sessions', `${pid}.json`), JSON.stringify({ pid, ...o }));
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  try {
+    assert.strictEqual(wake.liveSessions(dirs), null); // a version without these files
+    fs.mkdirSync(path.join(dirs[1], 'sessions'));
+    assert.strictEqual(wake.liveSessions(dirs).size, 0); // nothing is open
+    write(dirs[1], process.pid, { sessionId: 'open', entrypoint: 'claude-vscode' });
+    write(dirs[1], gone, { sessionId: 'closed', entrypoint: 'claude-vscode' });
+    write(dirs[1], process.ppid, { sessionId: 'script', entrypoint: 'sdk-cli' });
+    assert.deepStrictEqual([...wake.liveSessions(dirs)], ['open']);
+  } finally { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('wake: the hook of a process that is gone takes no message and is let go', () => {
+  const waiters = new wake.Waiters();
+  const res = () => ({ ended: false, on() {}, end() { this.ended = true; } });
+  const dead = res(), live = res();
+  waiters.add('closed', dead, String(spawnSync(process.execPath, ['-e', '']).pid));
+  waiters.add('open', live, String(process.pid));
+  assert.strictEqual(waiters.has('closed'), false);
+  assert.strictEqual(waiters.has('open'), true);
+  assert.deepStrictEqual([dead.ended, live.ended], [true, false]);
+});
+
+test('agents: closing a conversation ends its agents and commands, not those of others', () => {
+  const t = new AgentTracker();
+  const at = new Date().toISOString();
+  for (const s of ['closed', 'open']) {
+    t.note({ type: 'user', isSidechain: true, agentId: `a-${s}`, sessionId: s, timestamp: at, message: { content: 'do it' } });
+    t.note({ type: 'user', sessionId: s, timestamp: at, toolUseResult: { backgroundTaskId: `c-${s}` }, message: { content: [] } });
+  }
+  assert.deepStrictEqual([...t.sessions()].sort(), ['closed', 'open']);
+  t.end('closed');
+  assert.strictEqual(t.running(), 1);
+  assert.deepStrictEqual([t.heldBy('closed'), t.heldBy('open')], [0, 2]);
+  assert.strictEqual(t.list().find((a) => a.id === 'a-closed').state, 'stopped');
 });
 
 test('wake: the hook moves itself to the background before it waits', () => {
